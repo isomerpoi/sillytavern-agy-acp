@@ -1,4 +1,4 @@
-// ACP 会话池 v1.1.4：三区结构化解析 + 有状态前后缀差分引擎（彻底兼容卢克之光/糖糖公司/砂糖/Izumi 等底部 User/Assistant 破限与思维链注入）
+// ACP 会话池 v1.1.6：三区结构化解析 + 有状态前后缀差分 + 严密时间线回退检测（彻底兼容卢克之光/糖糖公司/MinDepth正则/hide隐藏插件与中途删楼回档）
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
@@ -24,6 +24,22 @@ function normalizeParagraphForFingerprint(text) {
     .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, '<TIME>')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * 提取楼层纯正文核心指纹：剥离思维链、折叠面板、代码块状态栏与 HTML/XML 标签，
+ * 避免酒馆 `min_depth` 正则（只保留最新一楼状态栏、剥除旧楼层状态栏）在楼层移位或删楼后造成哈希漂移。
+ * @param {string} text
+ */
+function computeCoreNarrativeHash(text) {
+  const stripped = String(text || '')
+    .replace(/<think(?:ing)?\b[^>]*>[\s\S]*?<\/think(?:ing)?>/gi, ' ')
+    .replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, ' ')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<[^>]{1,200}>/g, ' ');
+  const normalized = normalizeParagraphForFingerprint(stripped);
+  const basis = normalized.length > 0 ? normalized.slice(0, 240) : normalizeParagraphForFingerprint(text).slice(0, 240);
+  return sha256Short(basis);
 }
 
 function splitIntoParagraphs(text) {
@@ -340,6 +356,7 @@ export function analyzeMessages(messages) {
   const preDialogueParts = [];
   const priorDialogueParts = [];
   const priorUserHashes = [];
+  const chatAssistants = [];
   const chatAssistantHashes = [];
   const activePlayerParts = [];
   const activePromptParts = [];
@@ -368,6 +385,8 @@ export function analyzeMessages(messages) {
     });
 
     if (i >= chatStartIdx && !isPost && item.role === 'assistant') {
+      const coreHash = computeCoreNarrativeHash(item.text);
+      chatAssistants.push({ hash, coreHash });
       chatAssistantHashes.push(hash);
     }
 
@@ -426,31 +445,79 @@ export function analyzeMessages(messages) {
     systemSegments,
     systemPrompt,
     priorUserHashes,
+    chatAssistants,
     chatAssistantHashes,
     lastChatAssistantHash:
       chatAssistantHashes.length > 0 ? chatAssistantHashes[chatAssistantHashes.length - 1] : null,
+    lastChatAssistantCoreHash:
+      chatAssistants.length > 0 ? chatAssistants[chatAssistants.length - 1].coreHash : null,
     nonSystemSeq,
     isSingleMergedUserMessage,
   };
 }
 
 /**
- * 判断会话时间线是否正常向前推进（即上一轮模型生成的回复已被酒馆纳入历史楼层）。
- * - 正常续聊 / 点 Continue / 开启 hide 插件自动隐藏更早楼层：最新一条历史 assistant 楼层为全新内容（或 assistant 楼层总数增加） => 返回 `true`（死保缓存）。
- * - 删楼 / 删掉模型回复改上一句台词重发 / 重 Roll：上一轮生成的回复未出现在历史楼层中 => 返回 `false`（触发自动重建以彻底清除旧记忆）。
+ * 严密判断会话时间线是否正常向前推进（即上一轮模型生成的回复已被酒馆纳入历史楼层，且未发生删楼回退）：
+ * 1. 若上一轮被手动中止（`lastTurnWasAborted`）且楼层数未严格 `+1`，一律重建以清掉半截脏状态；
+ * 2. 提取剥除 `<think>` / `<details>` / 代码块状态栏后的纯正文核心指纹 `coreHash`，防止 `min_depth` 状态栏正则在删楼后改变旧楼层哈希骗过检测；
+ * 3. 若历史 `assistant` 楼层数持平或减少（`currCount <= prevCount`），仅当「上一轮末尾楼层完好退居当前倒数第二楼且末尾是全新楼层」（即 `hide` 插件隐藏顶部旧楼层）时放行保缓存；任何删后面楼层从中间玩、撤回改词、重 Roll 均 100% 返回 `false` 触发重建。
  */
 export function didTimelineAdvance(entry, analyzed) {
   if (!entry || !entry.hasCompletedAnyTurn) {
     return true;
   }
-  const seen = entry.seenChatAssistantHashes;
-  const hasBrandNewLastAssistant =
-    Boolean(analyzed.lastChatAssistantHash) &&
-    (!seen || !seen.has(analyzed.lastChatAssistantHash));
-  const assistantFloorCountGrew =
-    analyzed.chatAssistantHashes.length > (entry.lastChatAssistantCount ?? 0);
 
-  return hasBrandNewLastAssistant || assistantFloorCountGrew;
+  const currAsst = Array.isArray(analyzed.chatAssistants) ? analyzed.chatAssistants : [];
+  const prevCount = entry.lastChatAssistantCount ?? 0;
+  const prevLastCore = entry.lastChatAssistantCoreHash ?? null;
+
+  if (currAsst.length === 0) {
+    return false;
+  }
+
+  if (entry.lastTurnWasAborted && currAsst.length <= prevCount) {
+    return false;
+  }
+
+  const currLast = currAsst[currAsst.length - 1];
+  const seenFull = entry.seenChatAssistantHashes;
+  const seenCore = entry.seenChatAssistantCoreHashes;
+  const isAlreadySeenFloor =
+    Boolean(seenFull?.has(currLast.hash)) || Boolean(seenCore?.has(currLast.coreHash));
+
+  if (currAsst.length > prevCount) {
+    // 楼层数增长（常规续聊 N -> N+1）：校验上一轮末尾楼层仍完好保留在原位或倒数第二位
+    if (prevCount > 0 && prevLastCore) {
+      const atPrevSlot = currAsst[prevCount - 1]?.coreHash === prevLastCore;
+      const atSecondLast = currAsst[currAsst.length - 2]?.coreHash === prevLastCore;
+      if (!atPrevSlot && !atSecondLast) {
+        return false;
+      }
+    }
+    if (isAlreadySeenFloor) {
+      // 仅容许角色连续两轮回复完全相同的极短台词（如“……”），此时楼层数必须严格 +1 且没有中止
+      return !entry.lastTurnWasAborted && currAsst.length === prevCount + 1;
+    }
+    return true;
+  }
+
+  // 楼层数未增长（currAsst.length <= prevCount）：
+  // 唯一合法推进场景是 `hide` 插件隐藏了顶部早期楼层，同时底部新增了一楼回复 =>
+  // 此时末尾必须是全新未见过的楼层，且上一轮末尾楼层必须完好位于倒数第二楼！
+  if (isAlreadySeenFloor) {
+    return false;
+  }
+  if (prevCount > 0 && prevLastCore) {
+    if (currAsst.length < 2) {
+      return false;
+    }
+    if (currAsst[currAsst.length - 2]?.coreHash !== prevLastCore) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -1064,9 +1131,12 @@ export class SessionPool {
         prevNonSystemSeq: null,
         lastRawSingleUserText: null,
         priorUserCountAtLastTurn: 0,
-        lastChatAssistantCount: analyzed.chatAssistantHashes.length,
+        lastChatAssistantCount: analyzed.chatAssistants.length,
+        lastChatAssistantCoreHash: analyzed.lastChatAssistantCoreHash,
         seenChatAssistantHashes: new Set(analyzed.chatAssistantHashes),
+        seenChatAssistantCoreHashes: new Set(analyzed.chatAssistants.map((a) => a.coreHash)),
         hasCompletedAnyTurn: false,
+        lastTurnWasAborted: false,
         sentUserHashes: [...analyzed.priorUserHashes],
         knownParagraphHashes,
         turnCount: 0,
@@ -1197,9 +1267,12 @@ export class SessionPool {
 
       entry.turnCount += 1;
       entry.hasCompletedAnyTurn = true;
-      entry.lastChatAssistantCount = analyzed.chatAssistantHashes.length;
-      for (const h of analyzed.chatAssistantHashes) {
-        entry.seenChatAssistantHashes.add(h);
+      entry.lastTurnWasAborted = Boolean(turnResult.aborted || turnResult.stopReason === 'cancelled');
+      entry.lastChatAssistantCount = analyzed.chatAssistants.length;
+      entry.lastChatAssistantCoreHash = analyzed.lastChatAssistantCoreHash;
+      for (const a of analyzed.chatAssistants) {
+        entry.seenChatAssistantHashes.add(a.hash);
+        entry.seenChatAssistantCoreHashes.add(a.coreHash);
       }
       entry.lastPlayerUserText = effectivePlayerUserText;
       entry.lastPromptBodyText = promptBodyText;
