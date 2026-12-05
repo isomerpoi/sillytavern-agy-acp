@@ -700,6 +700,9 @@ export class SessionPool {
         await client.start();
         await client.newSession({ systemPrompt: initialSystemPrompt });
       } catch (err) {
+        if (err && typeof err === 'object' && !err.stderrHint && client.recentStderr) {
+          err.stderrHint = client.recentStderr;
+        }
         await client.close();
         if (this.useSandbox && process.platform !== 'win32') {
           this.log('WARN', 'sandbox_unavailable_fallback', {

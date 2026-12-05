@@ -171,14 +171,163 @@ export function detectOutputToolWrapper(body) {
   return null;
 }
 
-function buildEmptyReplyNotice(result) {
+const SAFETY_KEYWORDS_RE =
+  /prohibited_content|safety|harm_category|content[_\s-]?filter|blocklist|recitation|refusal|blocked\b|unsafe|policy\s*violation|finishreason:\s*other/i;
+
+function sanitizeRawSnippet(raw) {
+  const cleaned = String(raw || '')
+    .replace(/[A-Za-z]:\\[^\s"'),]+/g, '<path>')
+    .replace(/\/home\/[^\s"'),]+/g, '<path>')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer ***')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 140 ? `${cleaned.slice(0, 140)}...` : cleaned;
+}
+
+/**
+ * 将底层英文 RPC / CLI / 网络报错归纳翻译为直白易懂的酒馆中文排错提示。
+ * @param {any} err
+ * @returns {string}
+ */
+export function humanizeAgyError(err) {
+  const errMsg = String(err?.message || err || '');
+  const stderr = String(err?.stderrHint || '');
+  const combined = `${errMsg}\n${stderr}`;
+  const shortRaw = sanitizeRawSnippet(errMsg || stderr);
+  const rawSuffix = shortRaw ? `\n（底层信息：${shortRaw}）` : '';
+
+  if (SAFETY_KEYWORDS_RE.test(combined)) {
+    return (
+      '[AGY 提示：触发模型安全护甲（撞甲）]\n' +
+      '本轮剧情或设定触发了上游模型的安全过滤机制，请求被直接拦截了。\n' +
+      '建议：稍微收敛最新一楼里的直白敏感词、调整预设破甲表述，或换个模型档位重Roll试试。' +
+      rawSuffix
+    );
+  }
+
+  if (/tos_violation|terms of service|disabled in this account|account is paused|suspended|recertif/i.test(combined)) {
+    return (
+      '[AGY 提示：当前账号 AGY 权限受限（403）]\n' +
+      '上游提示该账号的 Antigravity 服务被暂停或需要完成合规确认。请打开电脑/服务器终端单独运行一次 agy 查看官方给出的链接提示，切勿使用重要主力号。' +
+      rawSuffix
+    );
+  }
+
+  if (/429|resource_exhausted|quota|too many requests|rate[_\s-]?limit/i.test(combined)) {
+    return (
+      '[AGY 提示：当前模型额度用尽或点太快了（429）]\n' +
+      '该模型分组的 5 小时额度或周额度已见底（或者短时间连点过快）。可以看一下聊天框上方的额度条：如果 Gemini 组用完了可先切去 Claude 组（或反过来），否则等倒计时重置后再聊。' +
+      rawSuffix
+    );
+  }
+
+  if (/503|overloaded|capacity|service unavailable|internal error|bad gateway|502|500\b/i.test(combined)) {
+    return (
+      '[AGY 提示：上游模型服务器繁忙（503）]\n' +
+      '当前选的模型正处于高峰期算力拥挤（高思考档或热门时段很常见）。等几秒钟直接重Roll，或者临时切到 -medium / -low 档位一般就能恢复。' +
+      rawSuffix
+    );
+  }
+
+  if (/401|unauthenticated|unauthorized|not logged in|login required|invalid_grant|token expired|auth/i.test(combined)) {
+    return (
+      '[AGY 提示：本机 AGY 未登录或登录已过期]\n' +
+      '后台 agy 的登录授权失效了。请打开运行酒馆那台机器的终端执行 agy（或 agy acp --login），在浏览器重新登录账号后再回来发消息。' +
+      rawSuffix
+    );
+  }
+
+  if (/enoent|spawn .* agy|not recognized|cannot find the file/i.test(combined)) {
+    return (
+      '[AGY 提示：没找到本机 agy 程序]\n' +
+      '插件没能在系统里找到 agy 可执行文件。请确认已用官方脚本安装好 agy CLI，然后重启一次酒馆。' +
+      rawSuffix
+    );
+  }
+
+  if (/model.*(not found|invalid|unknown|unsupported)|invalid model|unknown model/i.test(combined)) {
+    return (
+      '[AGY 提示：模型名称填错了]\n' +
+      '当前填写的模型 ID 不存在（注意原版 AGY 模型名必须带档位后缀，例如 gemini-4-neon-medium，不能只写 gemini-4-neon）。请到插头面板重新拉取并选择模型。' +
+      rawSuffix
+    );
+  }
+
+  if (/context length|too many tokens|prompt is too long|exceeds maximum|maximum context/i.test(combined)) {
+    return (
+      '[AGY 提示：上下文长度超过模型上限]\n' +
+      '当前累积的设定加聊天记录太长了。请点一下聊天框上方额度条右边的「扫帚图标」重置会话（或在酒馆减少上下文长度）后再继续。' +
+      rawSuffix
+    );
+  }
+
+  if (
+    /econnrefused|econnreset|etimedout|enotfound|dial tcp|tls|handshake|proxy|socket hang up|network|timed out after/i.test(
+      combined,
+    )
+  ) {
+    return (
+      '[AGY 提示：网络连接或代理超时]\n' +
+      '本机 agy 连不上 Google 上游服务。请检查代理软件是否正常开启；如果没开 TUN 模式，请在启动酒馆前设置 HTTP_PROXY / HTTPS_PROXY 以及 NO_PROXY=localhost,127.0.0.1。' +
+      rawSuffix
+    );
+  }
+
+  return (
+    '[AGY 提示：本轮调用出现异常]\n' +
+    '与本机 agy 进程通信时出错了，建议点一下额度条右边的「扫帚图标」重置会话后再试一次。' +
+    rawSuffix
+  );
+}
+
+/**
+ * 当模型正常结束但未产出任何正文时，分析原因并生成友好的中文提示（重点覆盖静默撞甲空回）。
+ * @param {any} result
+ * @returns {string}
+ */
+export function buildEmptyReplyNotice(result) {
+  if (result.aborted) return '';
+
+  if (result.timedOut) {
+    return (
+      '[AGY 提示：等待模型出字超时]\n' +
+      '已达到单轮等待时间上限仍未收到正文，可能是代理网络卡顿或高思考档位排队过久。建议检查代理网络，或切到 -medium / -low 档位重试。'
+    );
+  }
+
   if (result.permissionDeniedCount > 0) {
-    return `[AGY ACP 提示] 本轮模型尝试调用内置工具（已被安全策略拦截 ${result.permissionDeniedCount} 次）且未输出正文。如在酒馆开启了「函数调用（Function Calling）」，请先关闭后重试。`;
+    return (
+      `[AGY 提示：模型试图调用工具被安全拦截（共 ${result.permissionDeniedCount} 次）]\n` +
+      '模型没有写正文，而是去调了工具并被插件拦下了。如果你在酒馆顶部第一个滑块面板里开了「函数调用（Function Calling）」或挂了非输出封装类的工具插件，请把它关掉再重Roll。'
+    );
   }
+
+  const reasonAndStderr = `${result.stopReason || ''}\n${result.stderrHint || ''}`;
+  if (SAFETY_KEYWORDS_RE.test(reasonAndStderr)) {
+    return (
+      '[AGY 提示：触发模型安全护甲（撞甲）]\n' +
+      '本轮输入或生成内容触发了上游模型的安全过滤机制，回复被拦截为空。\n' +
+      '建议：稍微收敛最新一楼里的直白敏感描写、调整预设破甲词，或换个模型档位重Roll试试。'
+    );
+  }
+
   if (result.thoughtChars > 0) {
-    return '[AGY ACP 提示] 本轮模型仅输出了思考过程而未输出正文，导致内容为空。可尝试重生成，或在 AGY ACP 面板中开启思考流排查。';
+    return (
+      `[AGY 提示：思考到一半中断（疑似撞甲或格式卡住）]\n` +
+      `模型在后台思考了 ${result.thoughtChars} 字却没吐出正文，最常见的原因是思考过程中撞上了模型的安全护甲被掐断，或者被复杂的预设标签绕晕了。\n` +
+      '建议：直接重Roll一次，或把上一句话稍微改委婉一点再试。'
+    );
   }
-  return '';
+
+  return (
+    '[AGY 提示：模型返回了空内容（大概率撞了输入护甲）]\n' +
+    '本轮模型既没有思考也没有输出正文，最常见的原因是最新一楼、角色卡或刚触发的世界书里包含敏感词，直接触发了上游输入拦截（PROHIBITED_CONTENT）。\n' +
+    '建议：检查刚发出去的那句话或最新触发的世界书，稍微改委婉一点再重发。'
+  );
+}
+
+function buildTimeoutTailNotice() {
+  return '\n\n[AGY 提示：本轮生成已达到单轮超时上限自动收尾；如果经常写超长文被截断，可以在右上角「扩展 → AGY ACP 控制台」里把单轮超时秒数调大]';
 }
 
 /**
@@ -493,10 +642,14 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
         return;
       }
 
-      if (emittedTextChars === 0 && inlineErrors) {
-        const notice = buildEmptyReplyNotice(result);
-        if (notice) {
-          emitTextDelta(notice);
+      if (inlineErrors) {
+        if (emittedTextChars === 0) {
+          const notice = buildEmptyReplyNotice(result);
+          if (notice) {
+            emitTextDelta(notice);
+          }
+        } else if (result.timedOut) {
+          emitTextDelta(buildTimeoutTailNotice());
         }
       }
 
@@ -539,7 +692,8 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
         return;
       }
       if (inlineErrors) {
-        emitTextDelta(`\n\n[AGY ACP 错误] ${err.message}`);
+        const friendly = humanizeAgyError(err);
+        emitTextDelta(emittedTextChars > 0 ? `\n\n${friendly}` : friendly);
         if (toolWrapper && toolArgsOpened) {
           writeSseFrame(res, {
             id: completionId,
@@ -599,9 +753,13 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
     }
 
     let finalText = result.text;
-    if (!finalText.trim() && inlineErrors) {
-      const notice = buildEmptyReplyNotice(result);
-      if (notice) finalText = notice;
+    if (inlineErrors) {
+      if (!finalText.trim()) {
+        const notice = buildEmptyReplyNotice(result);
+        if (notice) finalText = notice;
+      } else if (result.timedOut) {
+        finalText += buildTimeoutTailNotice();
+      }
     }
 
     const promptTokens = result.usage?.inputTokens ?? 0;
@@ -651,7 +809,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
     if (abortController.signal.aborted || res.headersSent) return;
 
     if (inlineErrors) {
-      const errText = `[AGY ACP 错误] ${err.message}`;
+      const errText = humanizeAgyError(err);
       const message = toolWrapper
         ? {
             role: 'assistant',

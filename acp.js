@@ -392,6 +392,7 @@ export class AcpClient extends EventEmitter {
     this.availableModels = [];
     this.contextWindow = null;
     this.tier = null;
+    this.recentStderr = '';
     this.closed = false;
     this.closing = false;
   }
@@ -438,6 +439,8 @@ export class AcpClient extends EventEmitter {
     this.child.stderr.on('data', (chunk) => {
       const text = String(chunk).trim();
       if (text) {
+        this.recentStderr = (this.recentStderr ? `${this.recentStderr}\n${text}` : text).slice(-800);
+        this.activeTurn?.onStderr?.(text);
         this.log('WARN', 'acp_stderr', {
           chatKey: this.chatKey,
           pid,
@@ -606,6 +609,7 @@ export class AcpClient extends EventEmitter {
     let fullText = '';
     let thoughtChars = 0;
     let permissionDeniedCount = 0;
+    let stderrHint = '';
     let timedOut = false;
     let aborted = false;
     let streamingStopped = false;
@@ -629,6 +633,11 @@ export class AcpClient extends EventEmitter {
       },
       onPermissionDenied: () => {
         permissionDeniedCount += 1;
+      },
+      onStderr: (line) => {
+        if (stderrHint.length < 600) {
+          stderrHint = stderrHint ? `${stderrHint}\n${line}` : line;
+        }
       },
     };
 
@@ -702,6 +711,7 @@ export class AcpClient extends EventEmitter {
           aborted,
           permissionDeniedCount,
           thoughtChars,
+          stderrHint: stderrHint.slice(0, 600),
         };
       }
 
@@ -714,7 +724,13 @@ export class AcpClient extends EventEmitter {
         aborted: false,
         permissionDeniedCount,
         thoughtChars,
+        stderrHint: stderrHint.slice(0, 600),
       };
+    } catch (err) {
+      if (stderrHint && err && typeof err.message === 'string' && !err.stderrHint) {
+        err.stderrHint = stderrHint.slice(0, 600);
+      }
+      throw err;
     } finally {
       if (turnTimer) clearTimeout(turnTimer);
       if (signal && onAbort) {
@@ -929,7 +945,11 @@ export class AcpClient extends EventEmitter {
 
       if (Object.hasOwn(msg, 'error') && msg.error) {
         const errMsg = msg.error.message || JSON.stringify(msg.error);
-        entry.reject(new Error(`ACP RPC error (${entry.method}): ${errMsg}`));
+        const rpcErr = new Error(`ACP RPC error (${entry.method}): ${errMsg}`);
+        if (this.recentStderr) {
+          rpcErr.stderrHint = this.recentStderr;
+        }
+        entry.reject(rpcErr);
       } else {
         entry.resolve(msg.result);
       }
