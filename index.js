@@ -1,4 +1,5 @@
 // SillyTavern 服务端插件入口：单用户守卫、启动/关闭本地 HTTP 桥，挂载状态、官方额度查询、重置与运行期调参路由
+import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -9,13 +10,15 @@ import {
   FALLBACK_MODELS,
   fetchAgyModels,
   fetchAgyQuota,
+  normalizeProxyUrl,
 } from './acp.js';
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.1.2';
+const PLUGIN_VERSION = '1.1.3';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
+const CONFIG_FILE = path.join(PLUGIN_DIR, 'runtime-config.json');
 const WORKSPACES_ROOT = path.join(PLUGIN_DIR, 'workspaces');
 const BRIDGE_HOST = '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.AGY_ACP_PORT || 8770);
@@ -26,6 +29,7 @@ const DEFAULT_INCLUDE_THOUGHTS = process.env.AGY_ACP_INCLUDE_THOUGHTS === '1';
 const DEFAULT_INLINE_ERRORS = process.env.AGY_ACP_INLINE_ERRORS !== '0';
 const DEFAULT_AUTO_REBUILD = process.env.AGY_ACP_AUTO_REBUILD === '1';
 const DEFAULT_WORLDBOOK_DELTA = process.env.AGY_ACP_WORLDBOOK_DELTA !== '0';
+const DEFAULT_PROXY_URL = normalizeProxyUrl(process.env.AGY_ACP_PROXY || '');
 const HEARTBEAT_MS = Math.max(5, Number(process.env.AGY_ACP_HEARTBEAT_SECONDS || 10)) * 1000;
 
 const QUOTA_AUTO_TTL_MS = 5 * 60 * 1000;
@@ -39,15 +43,53 @@ export const info = {
 
 const log = createLogger(LOG_FILE);
 
+function loadPersistedConfig() {
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedConfig(cfg) {
+  try {
+    const payload = {
+      turnTimeoutSeconds: cfg.turnTimeoutSeconds,
+      includeThoughts: cfg.includeThoughts,
+      inlineErrors: cfg.inlineErrors,
+      autoRebuildOnEdit: cfg.autoRebuildOnEdit,
+      injectWorldbookDelta: cfg.injectWorldbookDelta,
+      proxyUrl: cfg.proxyUrl,
+    };
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  } catch (err) {
+    log('WARN', 'persist_config_failed', { error: err.message });
+  }
+}
+
+const savedCfg = loadPersistedConfig();
+
 let sessionPool = null;
 let bridge = null;
 let cachedModels = [...FALLBACK_MODELS];
 let runtimeConfig = {
-  turnTimeoutSeconds: Math.max(30, DEFAULT_TURN_TIMEOUT_SECONDS),
-  includeThoughts: DEFAULT_INCLUDE_THOUGHTS,
-  inlineErrors: DEFAULT_INLINE_ERRORS,
-  autoRebuildOnEdit: DEFAULT_AUTO_REBUILD,
-  injectWorldbookDelta: DEFAULT_WORLDBOOK_DELTA,
+  turnTimeoutSeconds:
+    typeof savedCfg.turnTimeoutSeconds === 'number' && Number.isFinite(savedCfg.turnTimeoutSeconds)
+      ? Math.max(30, Math.min(900, Math.round(savedCfg.turnTimeoutSeconds)))
+      : Math.max(30, DEFAULT_TURN_TIMEOUT_SECONDS),
+  includeThoughts:
+    typeof savedCfg.includeThoughts === 'boolean' ? savedCfg.includeThoughts : DEFAULT_INCLUDE_THOUGHTS,
+  inlineErrors:
+    typeof savedCfg.inlineErrors === 'boolean' ? savedCfg.inlineErrors : DEFAULT_INLINE_ERRORS,
+  autoRebuildOnEdit:
+    typeof savedCfg.autoRebuildOnEdit === 'boolean' ? savedCfg.autoRebuildOnEdit : DEFAULT_AUTO_REBUILD,
+  injectWorldbookDelta:
+    typeof savedCfg.injectWorldbookDelta === 'boolean'
+      ? savedCfg.injectWorldbookDelta
+      : DEFAULT_WORLDBOOK_DELTA,
+  proxyUrl: DEFAULT_PROXY_URL || normalizeProxyUrl(savedCfg.proxyUrl || ''),
   heartbeatSeconds: Math.round(HEARTBEAT_MS / 1000),
 };
 let quotaCache = null;
@@ -81,7 +123,7 @@ async function getQuotaSnapshot({ force = false } = {}) {
   }
 
   if (!quotaInFlight) {
-    quotaInFlight = fetchAgyQuota(AGY_PATH, log)
+    quotaInFlight = fetchAgyQuota(AGY_PATH, log, runtimeConfig.proxyUrl)
       .then((res) => {
         if (res.ok || !quotaCache) {
           quotaCache = res;
@@ -126,62 +168,93 @@ export async function init(router) {
   });
 
   router.get('/quota', async (req, res) => {
-    if (!pluginState.running) {
-      return res.status(503).json({
-        ok: false,
-        error: pluginState.message || 'AGY ACP Bridge is not running',
+    try {
+      if (!pluginState.running) {
+        return res.status(503).json({
+          ok: false,
+          error: pluginState.message || 'AGY ACP Bridge is not running',
+        });
+      }
+      const force = req.query?.force === '1' || req.query?.force === 'true';
+      const snapshot = await getQuotaSnapshot({ force });
+      return res.json({
+        ...snapshot,
+        tier: sessionPool?.latestTier || null,
       });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Quota query failed' });
     }
-    const force = req.query?.force === '1' || req.query?.force === 'true';
-    const snapshot = await getQuotaSnapshot({ force });
-    return res.json({
-      ...snapshot,
-      tier: sessionPool?.latestTier || null,
-    });
   });
 
   router.post('/reset', async (req, res) => {
-    if (!sessionPool) {
-      return res.status(503).json({ ok: false, error: 'Session pool is not active' });
+    try {
+      if (!sessionPool) {
+        return res.status(503).json({ ok: false, error: 'Session pool is not active' });
+      }
+      if (req.body?.clearWarnings) {
+        sessionPool.clearWarnings();
+        return res.json({ ok: true, clearedWarnings: true });
+      }
+      const chatKey = typeof req.body?.chatKey === 'string' ? req.body.chatKey.trim() : '';
+      const result = await sessionPool.resetSessions(chatKey);
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Reset failed' });
     }
-    if (req.body?.clearWarnings) {
-      sessionPool.clearWarnings();
-      return res.json({ ok: true, clearedWarnings: true });
-    }
-    const chatKey = typeof req.body?.chatKey === 'string' ? req.body.chatKey.trim() : '';
-    const result = await sessionPool.resetSessions(chatKey);
-    return res.json({ ok: true, ...result });
   });
 
   router.post('/config', (req, res) => {
-    if (!sessionPool) {
-      return res.status(503).json({ ok: false, error: 'Session pool is not active' });
-    }
-    const body = req.body || {};
-    if (typeof body.turnTimeoutSeconds === 'number' && Number.isFinite(body.turnTimeoutSeconds)) {
-      runtimeConfig.turnTimeoutSeconds = Math.max(30, Math.min(900, Math.round(body.turnTimeoutSeconds)));
-    }
-    if (typeof body.includeThoughts === 'boolean') {
-      runtimeConfig.includeThoughts = body.includeThoughts;
-    }
-    if (typeof body.inlineErrors === 'boolean') {
-      runtimeConfig.inlineErrors = body.inlineErrors;
-    }
-    if (typeof body.autoRebuildOnEdit === 'boolean') {
-      runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
-    }
-    if (typeof body.injectWorldbookDelta === 'boolean') {
-      runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
-    }
+    try {
+      if (!sessionPool) {
+        return res.status(503).json({ ok: false, error: 'Session pool is not active' });
+      }
+      const body = req.body || {};
+      const prevProxy = runtimeConfig.proxyUrl;
 
-    sessionPool.updateConfig({
-      turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
-      includeThoughts: runtimeConfig.includeThoughts,
-      autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
-      injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
-    });
+      if (typeof body.turnTimeoutSeconds === 'number' && Number.isFinite(body.turnTimeoutSeconds)) {
+        runtimeConfig.turnTimeoutSeconds = Math.max(30, Math.min(900, Math.round(body.turnTimeoutSeconds)));
+      }
+      if (typeof body.includeThoughts === 'boolean') {
+        runtimeConfig.includeThoughts = body.includeThoughts;
+      }
+      if (typeof body.inlineErrors === 'boolean') {
+        runtimeConfig.inlineErrors = body.inlineErrors;
+      }
+      if (typeof body.autoRebuildOnEdit === 'boolean') {
+        runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
+      }
+      if (typeof body.injectWorldbookDelta === 'boolean') {
+        runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
+      }
+      if (typeof body.proxyUrl === 'string') {
+        runtimeConfig.proxyUrl = normalizeProxyUrl(body.proxyUrl);
+      }
 
-    return res.json({ ok: true, config: { ...runtimeConfig } });
+      sessionPool.updateConfig({
+        turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
+        includeThoughts: runtimeConfig.includeThoughts,
+        autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
+        injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+        proxyUrl: runtimeConfig.proxyUrl,
+      });
+
+      savePersistedConfig(runtimeConfig);
+
+      // 若修改了代理地址，后台自动重新拉取一次模型与额度以立即生效
+      if (runtimeConfig.proxyUrl !== prevProxy) {
+        quotaFetchedAtMs = 0;
+        fetchAgyModels(AGY_PATH, log, runtimeConfig.proxyUrl)
+          .then((models) => {
+            cachedModels = models;
+          })
+          .catch(() => {});
+        getQuotaSnapshot({ force: true }).catch(() => {});
+      }
+
+      return res.json({ ok: true, config: { ...runtimeConfig } });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err?.message || 'Config update failed' });
+    }
   });
 
   // 单用户守卫：严禁多用户模式下共用同一个 AGY 账号
@@ -203,9 +276,11 @@ export async function init(router) {
     return;
   }
 
-  fetchAgyModels(AGY_PATH, log).then((models) => {
-    cachedModels = models;
-  });
+  fetchAgyModels(AGY_PATH, log, runtimeConfig.proxyUrl)
+    .then((models) => {
+      cachedModels = models;
+    })
+    .catch(() => {});
 
   sessionPool = new SessionPool({
     agyPath: AGY_PATH,
@@ -215,6 +290,7 @@ export async function init(router) {
     includeThoughts: runtimeConfig.includeThoughts,
     autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
     injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+    proxyUrl: runtimeConfig.proxyUrl,
     useSandbox: true,
     log,
   });

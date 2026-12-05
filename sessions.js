@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
-import { AcpClient, DEFAULT_AGY_PATH } from './acp.js';
+import { AcpClient, DEFAULT_AGY_PATH, normalizeProxyUrl } from './acp.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 const MAX_DELTA_SEGMENT_CHARS = 4000;
@@ -239,6 +239,7 @@ export class SessionPool {
     this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
     this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
     this.useSandbox = options.useSandbox !== false;
+    this.proxyUrl = normalizeProxyUrl(options.proxyUrl || '');
     this.log = options.log || (() => {});
 
     /** @type {Map<string, any>} */
@@ -314,11 +315,15 @@ export class SessionPool {
     if (typeof patch.injectWorldbookDelta === 'boolean') {
       this.injectWorldbookDelta = patch.injectWorldbookDelta;
     }
+    if (typeof patch.proxyUrl === 'string') {
+      this.proxyUrl = normalizeProxyUrl(patch.proxyUrl);
+    }
     this.log('INFO', 'session_pool_config_updated', {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
+      hasCustomProxy: Boolean(this.proxyUrl),
     });
   }
 
@@ -379,11 +384,13 @@ export class SessionPool {
 
     const prevChatChain = this.chatQueues.get(chatKey) || Promise.resolve();
     const nextChatChain = prevChatChain.then(task, task);
-    const trackedChain = nextChatChain.finally(() => {
-      if (this.chatQueues.get(chatKey) === trackedChain) {
-        this.chatQueues.delete(chatKey);
-      }
-    });
+    const trackedChain = nextChatChain
+      .catch(() => {})
+      .finally(() => {
+        if (this.chatQueues.get(chatKey) === trackedChain) {
+          this.chatQueues.delete(chatKey);
+        }
+      });
     this.chatQueues.set(chatKey, trackedChain);
 
     return nextChatChain;
@@ -645,6 +652,7 @@ export class SessionPool {
         chatKey,
         includeThoughts: this.includeThoughts,
         useSandbox: this.useSandbox,
+        proxyUrl: this.proxyUrl,
         log: this.log,
       });
 

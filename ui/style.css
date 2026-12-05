@@ -259,6 +259,27 @@
   text-align: center;
 }
 
+.agy-acp-config-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.agy-acp-proxy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agy-acp-proxy-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
 /* 聊天栏上方轻量额度条 */
 #agy-acp-chat-bar {
   display: flex;

@@ -248,7 +248,7 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.1')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.3')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
       }
     }
@@ -394,12 +394,16 @@
     const srvCfg = lastStatus?.config;
     if (srvCfg) {
       const timeoutInput = document.getElementById('agy-acp-timeout-sec');
+      const proxyInput = document.getElementById('agy-acp-proxy-url');
       const thoughtsChk = document.getElementById('agy-acp-include-thoughts');
       const inlineErrChk = document.getElementById('agy-acp-inline-errors');
       const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
       const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
+      }
+      if (proxyInput && document.activeElement !== proxyInput) {
+        proxyInput.value = String(srvCfg.proxyUrl || '');
       }
       if (thoughtsChk) thoughtsChk.checked = Boolean(srvCfg.includeThoughts);
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
@@ -602,6 +606,13 @@
                 <button type="button" class="agy-acp-btn" id="agy-acp-btn-save-timeout">应用</button>
               </div>
             </div>
+            <div class="agy-acp-config-stack">
+              <span>AGY 子进程代理地址（开了 TUN 可留空；没开 TUN 填本地端口如 127.0.0.1:7890 或 127.0.0.1:10808）</span>
+              <div class="agy-acp-proxy-row">
+                <input id="agy-acp-proxy-url" class="text_pole" type="text" placeholder="留空默认直连/走 TUN，例: http://127.0.0.1:7890" />
+                <button type="button" class="agy-acp-btn" id="agy-acp-btn-save-proxy">应用</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -646,6 +657,18 @@
     document.getElementById('agy-acp-btn-save-timeout')?.addEventListener('click', () => {
       const val = Number(document.getElementById('agy-acp-timeout-sec')?.value || 300);
       pushServerConfig({ turnTimeoutSeconds: val });
+    });
+
+    const saveProxy = () => {
+      const val = String(document.getElementById('agy-acp-proxy-url')?.value ?? '').trim();
+      pushServerConfig({ proxyUrl: val });
+    };
+    document.getElementById('agy-acp-btn-save-proxy')?.addEventListener('click', saveProxy);
+    document.getElementById('agy-acp-proxy-url')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveProxy();
+      }
     });
   }
 

@@ -38,7 +38,21 @@ function sendOpenAiError(res, statusCode, message, type = 'invalid_request_error
 
 function writeSseFrame(res, dataObj) {
   if (res.writableEnded || res.destroyed) return;
-  res.write(`data: ${JSON.stringify(dataObj)}\n\n`);
+  try {
+    res.write(`data: ${JSON.stringify(dataObj)}\n\n`);
+  } catch {
+    // 客户端中途断连时忽略 socket 写入异常
+  }
+}
+
+function finishSse(res) {
+  if (res.writableEnded || res.destroyed) return;
+  try {
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } catch {
+    // ignore
+  }
 }
 
 function escapeJsonStringFragment(text) {
@@ -268,7 +282,7 @@ export function humanizeAgyError(err) {
   ) {
     return (
       '[AGY 提示：网络连接或代理超时]\n' +
-      '本机 agy 连不上 Google 上游服务。请检查代理软件是否正常开启；如果没开 TUN 模式，请在启动酒馆前设置 HTTP_PROXY / HTTPS_PROXY 以及 NO_PROXY=localhost,127.0.0.1。' +
+      '本机 agy 连不上 Google 上游服务。请检查代理节点是否畅通；如果没开 TUN 模式，可打开酒馆右上角「扩展 → AGY ACP 额度与控制台」，在「AGY 子进程代理地址」填入本地代理端口（如 127.0.0.1:7890 或 127.0.0.1:10808）并点应用。' +
       rawSuffix
     );
   }
@@ -356,46 +370,51 @@ export function createBridgeServer({
   const sockets = new Set();
 
   const server = http.createServer(async (req, res) => {
-    const method = (req.method || 'GET').toUpperCase();
-    const pathname = normalizePathname(req.url);
+    try {
+      const method = (req.method || 'GET').toUpperCase();
+      const pathname = normalizePathname(req.url);
 
-    if (method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Allow': 'GET, POST, OPTIONS',
-      });
-      res.end();
-      return;
+      if (method === 'OPTIONS') {
+        res.writeHead(204, {
+          'Allow': 'GET, POST, OPTIONS',
+        });
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && (pathname === '/health' || pathname === '/v1/health')) {
+        sendJson(res, 200, {
+          ok: true,
+          host,
+          port,
+          ...sessionPool.getStats(),
+        });
+        return;
+      }
+
+      if (method === 'GET' && isModelsRoute(pathname)) {
+        const models = getModels();
+        sendJson(res, 200, {
+          object: 'list',
+          data: models.map((id) => ({
+            id,
+            object: 'model',
+            owned_by: 'antigravity',
+          })),
+        });
+        return;
+      }
+
+      if (method === 'POST' && isChatCompletionsRoute(pathname)) {
+        await handleChatCompletions(req, res, { sessionPool, getRuntimeOptions, log });
+        return;
+      }
+
+      sendOpenAiError(res, 404, `Unknown route: ${method} ${pathname}`, 'not_found_error');
+    } catch (err) {
+      log('ERROR', 'bridge_unhandled_request_error', { error: err?.message || String(err) });
+      sendOpenAiError(res, 500, `Internal bridge error: ${err?.message || 'unknown'}`, 'server_error');
     }
-
-    if (method === 'GET' && (pathname === '/health' || pathname === '/v1/health')) {
-      sendJson(res, 200, {
-        ok: true,
-        host,
-        port,
-        ...sessionPool.getStats(),
-      });
-      return;
-    }
-
-    if (method === 'GET' && isModelsRoute(pathname)) {
-      const models = getModels();
-      sendJson(res, 200, {
-        object: 'list',
-        data: models.map((id) => ({
-          id,
-          object: 'model',
-          owned_by: 'antigravity',
-        })),
-      });
-      return;
-    }
-
-    if (method === 'POST' && isChatCompletionsRoute(pathname)) {
-      await handleChatCompletions(req, res, { sessionPool, getRuntimeOptions, log });
-      return;
-    }
-
-    sendOpenAiError(res, 404, `Unknown route: ${method} ${pathname}`, 'not_found_error');
   });
 
   server.on('connection', (socket) => {
@@ -684,8 +703,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
           },
         ],
       });
-      res.write('data: [DONE]\n\n');
-      res.end();
+      finishSse(res);
     } catch (err) {
       log('ERROR', 'bridge_stream_error', { model, error: err.message });
       if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
@@ -722,8 +740,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
             },
           ],
         });
-        res.write('data: [DONE]\n\n');
-        res.end();
+        finishSse(res);
       } else {
         writeSseFrame(res, {
           error: {
@@ -731,8 +748,7 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
             type: 'server_error',
           },
         });
-        res.write('data: [DONE]\n\n');
-        res.end();
+        finishSse(res);
       }
     } finally {
       clearInterval(heartbeatTimer);

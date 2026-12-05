@@ -1,4 +1,4 @@
-# sillytavern-agy-acp (`v1.1.2`)
+# sillytavern-agy-acp (`v1.1.3`)
 
 一个**零第三方依赖**的 SillyTavern（酒馆）双栖扩展仓库（**服务端插件 + 配套前端额度与控制台扩展**）：通过 Google Antigravity CLI（`agy`）官方内置的 **ACP（Agent Client Protocol）** stdio JSON-RPC 协议，将本机已登录的 `agy` 暴露为仅限回环地址（`127.0.0.1:8770`）访问的 OpenAI 兼容端点，并在酒馆前端直接显示官方 5 小时 / 每周剩余额度进度条与重置倒计时。
 
@@ -112,6 +112,7 @@ https://github.com/isomerpoi/sillytavern-agy-acp
 | `AGY_ACP_HEARTBEAT_SECONDS` | `10` | 流式 SSE 空包心跳间隔秒数 |
 | `AGY_ACP_INCLUDE_THOUGHTS` | `0` | 设为 `1` 将思考流拼入正文（也可在前端面板热切换） |
 | `AGY_ACP_INLINE_ERRORS` | `1` | 设为 `0` 关闭楼层内报错展示（改为返回 HTTP 502） |
+| `AGY_ACP_PROXY` | 留空 | 为 `agy` 子进程单独指定代理（如 `http://127.0.0.1:7890`；也可直接在前端面板填写并持久化保存，无需开启 TUN 模式） |
 
 ---
 
@@ -119,7 +120,8 @@ https://github.com/isomerpoi/sillytavern-agy-acp
 
 | 现象 | 成因 | 解决方法 |
 |---|---|---|
-| `403 Forbidden` | 端点错填成 `/api/plugins/agy-acp/...` 被酒馆全局 CSRF 拦截 | 改填 `http://127.0.0.1:8770/v1/chat/completions`（切勿开启 `--disableCsrf`） |
+| `[AGY 提示：网络连接或代理超时]` | 没开 TUN 模式导致 `agy` 子进程直连 Google 超时 | 打开酒馆右上角「扩展 → AGY ACP 额度与控制台」，在 **「AGY 子进程代理地址」** 填入本地代理端口（如 `127.0.0.1:7890` 或 `127.0.0.1:10808`）并点应用 |
+| `403 Forbidden` | 端点错填成 `/api/plugins/agy-acp/...` 被酒馆全局 CSRF 拦截 | 改填 `http://127.0.0.1:8770/v1`（切勿开启 `--disableCsrf`） |
 | 端口占用（`EADDRINUSE`） | 残留进程占用了 `8770` | 结束旧进程或设置 `AGY_ACP_PORT=8771` 后重启酒馆 |
 | 插件未加载 | `enableServerPlugins` 未开或开启了 `enableUserAccounts: true` 触发单用户守卫 | 检查 `config.yaml` 与 `plugins/agy-acp/agy-acp.log` |
 | 首轮等待 7~16 秒 | 新建 `chatKey` 需拉起独立 worker 并注入系统提示词 | 正常冷启动开销；保持预设首段固定，第 2 轮起自动复用缓存 |
