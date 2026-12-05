@@ -248,7 +248,7 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.4')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.5')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
       }
     }
@@ -398,6 +398,7 @@
       const thoughtsChk = document.getElementById('agy-acp-include-thoughts');
       const inlineErrChk = document.getElementById('agy-acp-inline-errors');
       const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
+      const rewindRebuildChk = document.getElementById('agy-acp-rewind-rebuild');
       const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
@@ -408,6 +409,7 @@
       if (thoughtsChk) thoughtsChk.checked = Boolean(srvCfg.includeThoughts);
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
       if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
+      if (rewindRebuildChk) rewindRebuildChk.checked = srvCfg.autoRebuildOnRewind !== false;
       if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
     }
 
@@ -587,9 +589,13 @@
               <input id="agy-acp-wb-delta" type="checkbox" checked />
               <span>增量补充新触发的绿灯世界书段落（自动过滤时间微变与超大块）</span>
             </label>
+            <label class="checkbox_label" for="agy-acp-rewind-rebuild">
+              <input id="agy-acp-rewind-rebuild" type="checkbox" checked />
+              <span>删楼 / 撤回改词 / 重Roll 时自动重置会话记忆（防记住已删剧情，正常续聊不破缓存）</span>
+            </label>
             <label class="checkbox_label" for="agy-acp-auto-rebuild">
               <input id="agy-acp-auto-rebuild" type="checkbox" />
-              <span>检测前文变动自动销毁重建会话（深度注入预设切勿勾选，改楼层后请手动点扫帚重置）</span>
+              <span>连更早历史楼层的字词微变也强制重建（深度注入/自动隐藏插件请勿勾选）</span>
             </label>
             <label class="checkbox_label" for="agy-acp-inline-errors">
               <input id="agy-acp-inline-errors" type="checkbox" checked />
@@ -640,6 +646,10 @@
 
     document.getElementById('agy-acp-wb-delta')?.addEventListener('change', (e) => {
       pushServerConfig({ injectWorldbookDelta: Boolean(e.target.checked) });
+    });
+
+    document.getElementById('agy-acp-rewind-rebuild')?.addEventListener('change', (e) => {
+      pushServerConfig({ autoRebuildOnRewind: Boolean(e.target.checked) });
     });
 
     document.getElementById('agy-acp-auto-rebuild')?.addEventListener('change', (e) => {

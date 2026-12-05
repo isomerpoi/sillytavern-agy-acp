@@ -292,10 +292,6 @@ export function computeChatKey(messages) {
     const firstChat = normalizedItems[chatStartIdx];
     if (firstChat.role === 'assistant') {
       openingGreetingSlice = normalizeParagraphForFingerprint(firstChat.text.slice(0, 384));
-      // 若紧邻开场白之后就是第一楼玩家输入，一并纳入锚点，使同角色卡「新开对话」自动隔离旧会话
-      if (chatStartIdx + 1 < normalizedItems.length && normalizedItems[chatStartIdx + 1].role === 'user') {
-        firstUserSlice = normalizeParagraphForFingerprint(normalizedItems[chatStartIdx + 1].text.slice(0, 256));
-      }
     } else if (firstChat.role === 'user') {
       firstUserSlice = normalizeParagraphForFingerprint(firstChat.text.slice(0, 256));
     }
@@ -344,6 +340,7 @@ export function analyzeMessages(messages) {
   const preDialogueParts = [];
   const priorDialogueParts = [];
   const priorUserHashes = [];
+  const chatAssistantHashes = [];
   const activePlayerParts = [];
   const activePromptParts = [];
   const nonSystemSeq = [];
@@ -369,6 +366,10 @@ export function analyzeMessages(messages) {
       isPostHistory: isPost,
       isPreHistory: i < chatStartIdx,
     });
+
+    if (i >= chatStartIdx && !isPost && item.role === 'assistant') {
+      chatAssistantHashes.push(hash);
+    }
 
     if (i < chatStartIdx) {
       const label = item.role === 'assistant' ? 'Assistant' : 'User';
@@ -425,9 +426,31 @@ export function analyzeMessages(messages) {
     systemSegments,
     systemPrompt,
     priorUserHashes,
+    chatAssistantHashes,
+    lastChatAssistantHash:
+      chatAssistantHashes.length > 0 ? chatAssistantHashes[chatAssistantHashes.length - 1] : null,
     nonSystemSeq,
     isSingleMergedUserMessage,
   };
+}
+
+/**
+ * 判断会话时间线是否正常向前推进（即上一轮模型生成的回复已被酒馆纳入历史楼层）。
+ * - 正常续聊 / 点 Continue / 开启 hide 插件自动隐藏更早楼层：最新一条历史 assistant 楼层为全新内容（或 assistant 楼层总数增加） => 返回 `true`（死保缓存）。
+ * - 删楼 / 删掉模型回复改上一句台词重发 / 重 Roll：上一轮生成的回复未出现在历史楼层中 => 返回 `false`（触发自动重建以彻底清除旧记忆）。
+ */
+export function didTimelineAdvance(entry, analyzed) {
+  if (!entry || !entry.hasCompletedAnyTurn) {
+    return true;
+  }
+  const seen = entry.seenChatAssistantHashes;
+  const hasBrandNewLastAssistant =
+    Boolean(analyzed.lastChatAssistantHash) &&
+    (!seen || !seen.has(analyzed.lastChatAssistantHash));
+  const assistantFloorCountGrew =
+    analyzed.chatAssistantHashes.length > (entry.lastChatAssistantCount ?? 0);
+
+  return hasBrandNewLastAssistant || assistantFloorCountGrew;
 }
 
 /**
@@ -569,7 +592,9 @@ export class SessionPool {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60 * 1000;
     this.turnTimeoutMs = options.turnTimeoutMs ?? 300 * 1000;
     this.includeThoughts = Boolean(options.includeThoughts);
-    // 默认关闭前文微变自动销毁重建，防止酒馆深度注入（@Depth）与提示词正则误杀缓存
+    // 默认开启「删楼 / 撤回改词 / 重Roll / 新开对话」时间线回退自动重建（零误伤正常续聊缓存，彻底防止模型记住已删剧情）
+    this.autoRebuildOnRewind = options.autoRebuildOnRewind !== false;
+    // 默认关闭前文微变强制重建，防止酒馆深度注入（@Depth）与提示词正则误杀缓存
     this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
     this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
     this.useSandbox = options.useSandbox !== false;
@@ -643,6 +668,9 @@ export class SessionPool {
         entry.client.includeThoughts = patch.includeThoughts;
       }
     }
+    if (typeof patch.autoRebuildOnRewind === 'boolean') {
+      this.autoRebuildOnRewind = patch.autoRebuildOnRewind;
+    }
     if (typeof patch.autoRebuildOnEdit === 'boolean') {
       this.autoRebuildOnEdit = patch.autoRebuildOnEdit;
     }
@@ -655,6 +683,7 @@ export class SessionPool {
     this.log('INFO', 'session_pool_config_updated', {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
+      autoRebuildOnRewind: this.autoRebuildOnRewind,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
       hasCustomProxy: Boolean(this.proxyUrl),
@@ -775,6 +804,7 @@ export class SessionPool {
       idleTimeoutMinutes: Math.round(this.idleTimeoutMs / 60_000),
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
+      autoRebuildOnRewind: this.autoRebuildOnRewind,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
       tier: this.latestTier,
@@ -964,7 +994,23 @@ export class SessionPool {
       entry = undefined;
     }
 
-    // 仅当用户显式开启 autoRebuildOnEdit 时才自动销毁重建；默认保留活会话死保缓存
+    // 1. 默认智能检测「删楼 / 删掉模型回复改上一句重发 / 重Roll / 新开对话」：
+    //    正常往下续聊每一轮都会新增一条历史 assistant 楼层（100% 死保缓存，不受 @Depth 或 hide 插件影响）；
+    //    一旦上一轮模型已生成过回合但未出现在本轮历史中，立即自动重建干净会话，彻底杜绝记住已删剧情。
+    if (entry && this.autoRebuildOnRewind && !didTimelineAdvance(entry, analyzed)) {
+      this.sessions.delete(chatKey);
+      this.log('INFO', 'session_rebuilding_timeline_rewound', {
+        chatKey,
+        oldSessionId: entry.client.sessionId,
+        prevAssistantFloors: entry.lastChatAssistantCount,
+        currAssistantFloors: analyzed.chatAssistantHashes.length,
+      });
+      await entry.client.close();
+      entry = undefined;
+      rebuilt = true;
+    }
+
+    // 2. 可选严格模式：仅当用户显式开启 autoRebuildOnEdit 时，连更早楼层的细微字词变动也强制销毁重建
     if (entry && this.autoRebuildOnEdit && this.#hasHistoryDiverged(entry, analyzed)) {
       this.sessions.delete(chatKey);
       this.log('INFO', 'session_rebuilding_history_modified', {
@@ -1018,6 +1064,9 @@ export class SessionPool {
         prevNonSystemSeq: null,
         lastRawSingleUserText: null,
         priorUserCountAtLastTurn: 0,
+        lastChatAssistantCount: analyzed.chatAssistantHashes.length,
+        seenChatAssistantHashes: new Set(analyzed.chatAssistantHashes),
+        hasCompletedAnyTurn: false,
         sentUserHashes: [...analyzed.priorUserHashes],
         knownParagraphHashes,
         turnCount: 0,
@@ -1147,6 +1196,11 @@ export class SessionPool {
       });
 
       entry.turnCount += 1;
+      entry.hasCompletedAnyTurn = true;
+      entry.lastChatAssistantCount = analyzed.chatAssistantHashes.length;
+      for (const h of analyzed.chatAssistantHashes) {
+        entry.seenChatAssistantHashes.add(h);
+      }
       entry.lastPlayerUserText = effectivePlayerUserText;
       entry.lastPromptBodyText = promptBodyText;
       entry.prevNonSystemSeq = analyzed.nonSystemSeq;

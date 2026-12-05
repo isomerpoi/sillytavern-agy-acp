@@ -15,7 +15,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.1.4';
+const PLUGIN_VERSION = '1.1.5';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(PLUGIN_DIR, 'runtime-config.json');
@@ -27,6 +27,7 @@ const IDLE_MINUTES = Number(process.env.AGY_ACP_IDLE_MINUTES || 30);
 const DEFAULT_TURN_TIMEOUT_SECONDS = Number(process.env.AGY_ACP_TURN_TIMEOUT_SECONDS || 300);
 const DEFAULT_INCLUDE_THOUGHTS = process.env.AGY_ACP_INCLUDE_THOUGHTS === '1';
 const DEFAULT_INLINE_ERRORS = process.env.AGY_ACP_INLINE_ERRORS !== '0';
+const DEFAULT_REWIND_REBUILD = process.env.AGY_ACP_REWIND_REBUILD !== '0';
 const DEFAULT_AUTO_REBUILD = process.env.AGY_ACP_AUTO_REBUILD === '1';
 const DEFAULT_WORLDBOOK_DELTA = process.env.AGY_ACP_WORLDBOOK_DELTA !== '0';
 const DEFAULT_PROXY_URL = normalizeProxyUrl(process.env.AGY_ACP_PROXY || '');
@@ -59,6 +60,7 @@ function savePersistedConfig(cfg) {
       turnTimeoutSeconds: cfg.turnTimeoutSeconds,
       includeThoughts: cfg.includeThoughts,
       inlineErrors: cfg.inlineErrors,
+      autoRebuildOnRewind: cfg.autoRebuildOnRewind,
       autoRebuildOnEdit: cfg.autoRebuildOnEdit,
       injectWorldbookDelta: cfg.injectWorldbookDelta,
       proxyUrl: cfg.proxyUrl,
@@ -83,6 +85,10 @@ let runtimeConfig = {
     typeof savedCfg.includeThoughts === 'boolean' ? savedCfg.includeThoughts : DEFAULT_INCLUDE_THOUGHTS,
   inlineErrors:
     typeof savedCfg.inlineErrors === 'boolean' ? savedCfg.inlineErrors : DEFAULT_INLINE_ERRORS,
+  autoRebuildOnRewind:
+    typeof savedCfg.autoRebuildOnRewind === 'boolean'
+      ? savedCfg.autoRebuildOnRewind
+      : DEFAULT_REWIND_REBUILD,
   autoRebuildOnEdit:
     typeof savedCfg.autoRebuildOnEdit === 'boolean' ? savedCfg.autoRebuildOnEdit : DEFAULT_AUTO_REBUILD,
   injectWorldbookDelta:
@@ -220,6 +226,9 @@ export async function init(router) {
       if (typeof body.inlineErrors === 'boolean') {
         runtimeConfig.inlineErrors = body.inlineErrors;
       }
+      if (typeof body.autoRebuildOnRewind === 'boolean') {
+        runtimeConfig.autoRebuildOnRewind = body.autoRebuildOnRewind;
+      }
       if (typeof body.autoRebuildOnEdit === 'boolean') {
         runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
       }
@@ -233,6 +242,7 @@ export async function init(router) {
       sessionPool.updateConfig({
         turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
         includeThoughts: runtimeConfig.includeThoughts,
+        autoRebuildOnRewind: runtimeConfig.autoRebuildOnRewind,
         autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
         injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
         proxyUrl: runtimeConfig.proxyUrl,
@@ -288,6 +298,7 @@ export async function init(router) {
     idleTimeoutMs: Math.max(1, IDLE_MINUTES) * 60 * 1000,
     turnTimeoutMs: runtimeConfig.turnTimeoutSeconds * 1000,
     includeThoughts: runtimeConfig.includeThoughts,
+    autoRebuildOnRewind: runtimeConfig.autoRebuildOnRewind,
     autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
     injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
     proxyUrl: runtimeConfig.proxyUrl,
