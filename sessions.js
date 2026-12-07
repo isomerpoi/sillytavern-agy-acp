@@ -1,4 +1,4 @@
-// ACP 会话池 v1.1.6：三区结构化解析 + 有状态前后缀差分 + 严密时间线回退检测（彻底兼容卢克之光/糖糖公司/MinDepth正则/hide隐藏插件与中途删楼回档）
+// ACP 会话池 v1.1.7：三区解析 + 有状态前后缀差分 + 按模型底座分轨保主缓存（兼容副模型救场）+ 可选重Roll保缓存模式
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
@@ -9,6 +9,22 @@ const MAX_DELTA_SEGMENT_CHARS = 4000;
 const MAX_DELTA_TOTAL_CHARS = 6000;
 // 复用会话时允许随本轮用户输入附带的尾部固定锚点总字数上限（覆盖卢克之光 231 字 + 尾部格式/CoT 规则，同时避免万字静态块重复刷屏）
 const MAX_TAIL_ANCHOR_REPEAT_CHARS = 3500;
+// 同一对话最多并存的不同模型底座轨道数（主模型 + 副模型救场各占一轨，互不顶掉缓存，超出自动淘汰最久未用轨）
+const MAX_LANES_PER_CHAT = 2;
+
+/**
+ * 提取模型底座系列名（剥离思维档位后缀），使同系列调档共用会话，跨底座（如 neon <-> carbon / claude）自动分轨隔离保缓存。
+ * @param {string} [model]
+ * @returns {string}
+ */
+export function extractModelFamily(model) {
+  const raw = String(model || 'default').trim().toLowerCase() || 'default';
+  return raw.replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, '') || raw;
+}
+
+function safePathSegment(str) {
+  return String(str || 'default').replace(/[^a-z0-9._-]/gi, '_').slice(0, 64) || 'default';
+}
 
 function sha256Short(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
@@ -521,9 +537,29 @@ export function didTimelineAdvance(entry, analyzed) {
 }
 
 /**
+ * 检测本轮请求是否为与上一轮序列 100% 一致的纯重 Roll（未删楼、未改玩家台词、且上一轮未中途停止）。
+ */
+export function isExactRerollRequest(entry, analyzed) {
+  if (!entry || !entry.hasCompletedAnyTurn || entry.lastTurnWasAborted) {
+    return false;
+  }
+  const prev = entry.prevNonSystemSeq;
+  const curr = analyzed.nonSystemSeq;
+  if (!Array.isArray(prev) || prev.length === 0 || prev.length !== curr.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i++) {
+    if (prev[i].role !== curr[i].role || prev[i].hash !== curr[i].hash) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * 有状态前后缀差分：对比上一轮与本轮的 `nonSystemSeq`（全部 user/assistant 序列），
  * 自动剥离固定前置引导与固定尾部锚点（如卢克之光 231 字底部声明、糖糖公司尾部多段 CoT），
- * 100% 精准提取本轮真实新增的玩家输入，同时保留适量尾部破限/格式锚点并准确识别真正的重 Roll。
+ * 100% 精准提取本轮真实新增的玩家输入，同时支持「副模型救场切回主模型时的中间回合自动补齐」与真正的重 Roll 识别。
  */
 export function resolveReusedTurnDelta(entry, analyzed) {
   const prev = entry.prevNonSystemSeq;
@@ -536,6 +572,7 @@ export function resolveReusedTurnDelta(entry, analyzed) {
       analyzed.priorUserHashes.length === entry.priorUserCountAtLastTurn;
     return {
       isRegenerate: isRegenFallback,
+      bridgedTurnsCount: 0,
       playerUserText: analyzed.playerUserText,
       promptBodyText: analyzed.userText,
     };
@@ -552,10 +589,11 @@ export function resolveReusedTurnDelta(entry, analyzed) {
     prefixLen += 1;
   }
 
-  // 完全一致 => 100% 确认为酒馆重 Roll（Regenerate），原样重发上一轮记录的完整本轮消息体
+  // 完全一致 => 100% 确认为酒馆纯重 Roll（Regenerate），原样重发上一轮记录的完整本轮消息体
   if (prev.length === curr.length && prefixLen === curr.length) {
     return {
       isRegenerate: true,
+      bridgedTurnsCount: 0,
       playerUserText: entry.lastPlayerUserText || analyzed.playerUserText,
       promptBodyText: entry.lastPromptBodyText || analyzed.userText,
     };
@@ -575,12 +613,35 @@ export function resolveReusedTurnDelta(entry, analyzed) {
   const delta = curr.slice(prefixLen, curr.length - suffixLen);
   const tailSuffix = curr.slice(curr.length - suffixLen);
 
-  // 3. 在中间新增/变动切片 `delta` 中跳过上一轮模型刚生成的历史 assistant 楼层（以及因 @Depth 移位重排在其前面的旧楼层）
-  let deltaLastChatAsstIdx = -1;
-  for (let i = delta.length - 1; i >= 0; i--) {
+  // 3. 定位中间切片 `delta` 中的历史 assistant 楼层：
+  //    - 常规单模型续聊（新增 assistant 楼层 <= 1）：直接跳过至最后一条历史 assistant，后面即为本轮新输入；
+  //    - 跨模型分轨回归（如上一轮触发了卢克「副模型救场」，当前主模型轨道跳过了中间 M 轮）：
+  //      跳过第一条属于本轨道自己上次生成的 assistant，把中间由副模型生成的回合组装为衔接块一并补给主模型！
+  const chatAsstIndicesInDelta = [];
+  for (let i = 0; i < delta.length; i++) {
     if (delta[i].role === 'assistant' && !delta[i].isPostHistory && !delta[i].isPreHistory) {
-      deltaLastChatAsstIdx = i;
-      break;
+      chatAsstIndicesInDelta.push(i);
+    }
+  }
+
+  const deltaLastChatAsstIdx =
+    chatAsstIndicesInDelta.length > 0 ? chatAsstIndicesInDelta[chatAsstIndicesInDelta.length - 1] : -1;
+  const asstFloorGrowth =
+    (Array.isArray(analyzed.chatAssistants) ? analyzed.chatAssistants.length : 0) -
+    (entry.lastChatAssistantCount ?? 0);
+
+  let bridgedBlock = '';
+  let bridgedTurnsCount = 0;
+  if (asstFloorGrowth >= 2 && chatAsstIndicesInDelta.length >= 2) {
+    // 第一条 chatAsstIndicesInDelta[0] 是本轨道自己上一次成功生成的回复，其后至 deltaLastChatAsstIdx 均由副模型轨道在中间轮次生成
+    const startIdx = chatAsstIndicesInDelta[0] + 1;
+    const missedSlice = delta.slice(startIdx, deltaLastChatAsstIdx + 1).filter((x) => !x.isPostHistory && !x.isPreHistory);
+    if (missedSlice.length > 0) {
+      bridgedTurnsCount = missedSlice.filter((x) => x.role === 'assistant').length;
+      const lines = missedSlice.map((x) => `${x.role === 'assistant' ? 'Assistant' : 'User'}: ${x.text}`);
+      bridgedBlock =
+        '[中间轮次剧情同步（以下对话由副模型在中间轮次救场生成，请将其视为已发生的正式剧情并自然衔接回应下方最新输入）]\n' +
+        lines.join('\n\n');
     }
   }
 
@@ -588,6 +649,9 @@ export function resolveReusedTurnDelta(entry, analyzed) {
 
   let playerUserText = '';
   const bodyParts = [];
+  if (bridgedBlock) {
+    bodyParts.push(bridgedBlock);
+  }
 
   if (newTurnItems.length > 0) {
     const primaryUserItems = newTurnItems.filter((x) => x.role === 'user' && !x.isPostHistory);
@@ -606,6 +670,7 @@ export function resolveReusedTurnDelta(entry, analyzed) {
     bodyParts.push(analyzed.userText);
     return {
       isRegenerate: false,
+      bridgedTurnsCount: 0,
       playerUserText,
       promptBodyText: bodyParts.join('\n\n'),
     };
@@ -626,6 +691,7 @@ export function resolveReusedTurnDelta(entry, analyzed) {
 
   return {
     isRegenerate: false,
+    bridgedTurnsCount,
     playerUserText,
     promptBodyText,
   };
@@ -661,6 +727,8 @@ export class SessionPool {
     this.includeThoughts = Boolean(options.includeThoughts);
     // 默认开启「删楼 / 撤回改词 / 重Roll / 新开对话」时间线回退自动重建（零误伤正常续聊缓存，彻底防止模型记住已删剧情）
     this.autoRebuildOnRewind = options.autoRebuildOnRewind !== false;
+    // 可选「纯重 Roll 保缓存省额度模式」（Pro 账号推荐：纯点重 Roll 不销毁会话，自动附带作废上一版草稿指令继续吃 85% 缓存；真删楼仍自动重建）
+    this.keepCacheOnReroll = Boolean(options.keepCacheOnReroll);
     // 默认关闭前文微变强制重建，防止酒馆深度注入（@Depth）与提示词正则误杀缓存
     this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
     this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
@@ -738,6 +806,9 @@ export class SessionPool {
     if (typeof patch.autoRebuildOnRewind === 'boolean') {
       this.autoRebuildOnRewind = patch.autoRebuildOnRewind;
     }
+    if (typeof patch.keepCacheOnReroll === 'boolean') {
+      this.keepCacheOnReroll = patch.keepCacheOnReroll;
+    }
     if (typeof patch.autoRebuildOnEdit === 'boolean') {
       this.autoRebuildOnEdit = patch.autoRebuildOnEdit;
     }
@@ -751,6 +822,7 @@ export class SessionPool {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
       autoRebuildOnRewind: this.autoRebuildOnRewind,
+      keepCacheOnReroll: this.keepCacheOnReroll,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
       hasCustomProxy: Boolean(this.proxyUrl),
@@ -758,17 +830,18 @@ export class SessionPool {
   }
 
   /**
-   * 手动重置指定 chatKey 或全部活跃会话。
-   * @param {string} [chatKey]
+   * 手动重置指定 laneKey / chatKey 或全部活跃会话。
+   * @param {string} [targetKey]
    */
-  async resetSessions(chatKey = '') {
+  async resetSessions(targetKey = '') {
     return this.#runWithGlobalLock(async () => {
       const targets = [];
-      if (chatKey) {
-        const entry = this.sessions.get(chatKey);
-        if (entry) {
-          this.sessions.delete(chatKey);
-          targets.push(entry);
+      if (targetKey) {
+        for (const [key, entry] of this.sessions) {
+          if (key === targetKey || entry.chatKey === targetKey) {
+            this.sessions.delete(key);
+            targets.push(entry);
+          }
         }
       } else {
         for (const entry of this.sessions.values()) {
@@ -779,7 +852,7 @@ export class SessionPool {
 
       await Promise.allSettled(targets.map((entry) => entry.client.close()));
       this.log('INFO', 'sessions_reset', {
-        target: chatKey || 'all',
+        target: targetKey || 'all',
         closedCount: targets.length,
       });
       return { closedCount: targets.length };
@@ -831,17 +904,18 @@ export class SessionPool {
     const now = Date.now();
     const expired = [];
 
-    for (const [chatKey, entry] of this.sessions) {
+    for (const [laneKey, entry] of this.sessions) {
       if (!entry.busy && now - entry.lastActiveAt > this.idleTimeoutMs) {
-        expired.push([chatKey, entry]);
+        expired.push([laneKey, entry]);
       }
     }
 
-    for (const [chatKey, entry] of expired) {
-      if (this.sessions.get(chatKey) !== entry) continue;
-      this.sessions.delete(chatKey);
+    for (const [laneKey, entry] of expired) {
+      if (this.sessions.get(laneKey) !== entry) continue;
+      this.sessions.delete(laneKey);
       this.log('INFO', 'session_idle_reaped', {
-        chatKey,
+        chatKey: entry.chatKey,
+        laneKey,
         sessionId: entry.client.sessionId,
         idleMs: now - entry.lastActiveAt,
       });
@@ -851,9 +925,11 @@ export class SessionPool {
 
   getStats() {
     const items = [];
-    for (const [chatKey, entry] of this.sessions) {
+    for (const [laneKey, entry] of this.sessions) {
       items.push({
-        chatKey,
+        chatKey: entry.chatKey,
+        laneKey,
+        modelFamily: entry.modelFamily,
         sessionId: entry.client.sessionId,
         pid: entry.client.child?.pid ?? null,
         model: entry.client.currentModel,
@@ -872,6 +948,7 @@ export class SessionPool {
       turnTimeoutSeconds: Math.round(this.turnTimeoutMs / 1000),
       includeThoughts: this.includeThoughts,
       autoRebuildOnRewind: this.autoRebuildOnRewind,
+      keepCacheOnReroll: this.keepCacheOnReroll,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
       tier: this.latestTier,
@@ -1053,35 +1130,44 @@ export class SessionPool {
       );
     }
 
-    let entry = this.sessions.get(chatKey);
+    const modelFamily = extractModelFamily(model);
+    const laneKey = `${chatKey}::${modelFamily}`;
+
+    let entry = this.sessions.get(laneKey);
     let rebuilt = false;
 
     if (entry && !entry.client.isAlive()) {
-      this.sessions.delete(chatKey);
+      this.sessions.delete(laneKey);
       entry = undefined;
     }
 
-    // 1. 默认智能检测「删楼 / 删掉模型回复改上一句重发 / 重Roll / 新开对话」：
-    //    正常往下续聊每一轮都会新增一条历史 assistant 楼层（100% 死保缓存，不受 @Depth 或 hide 插件影响）；
-    //    一旦上一轮模型已生成过回合但未出现在本轮历史中，立即自动重建干净会话，彻底杜绝记住已删剧情。
-    if (entry && this.autoRebuildOnRewind && !didTimelineAdvance(entry, analyzed)) {
-      this.sessions.delete(chatKey);
-      this.log('INFO', 'session_rebuilding_timeline_rewound', {
-        chatKey,
-        oldSessionId: entry.client.sessionId,
-        prevAssistantFloors: entry.lastChatAssistantCount,
-        currAssistantFloors: analyzed.chatAssistantHashes.length,
-      });
-      await entry.client.close();
-      entry = undefined;
-      rebuilt = true;
+    const pureReroll = entry ? isExactRerollRequest(entry, analyzed) : false;
+
+    // 1. 智能时间线回退检测：
+    //    - 若是纯重 Roll 且用户开启了 `keepCacheOnReroll`（Pro 省额度模式），保留活会话继续吃 85% 缓存并附带防串戏指令；
+    //    - 否则只要发生删楼、改词重发、或未开启重 Roll 保缓存模式时的重 Roll，立即销毁重建干净会话。
+    if (entry && !(pureReroll && this.keepCacheOnReroll)) {
+      if (this.autoRebuildOnRewind && !didTimelineAdvance(entry, analyzed)) {
+        this.sessions.delete(laneKey);
+        this.log('INFO', 'session_rebuilding_timeline_rewound', {
+          chatKey,
+          laneKey,
+          oldSessionId: entry.client.sessionId,
+          prevAssistantFloors: entry.lastChatAssistantCount,
+          currAssistantFloors: analyzed.chatAssistantHashes.length,
+        });
+        await entry.client.close();
+        entry = undefined;
+        rebuilt = true;
+      }
     }
 
     // 2. 可选严格模式：仅当用户显式开启 autoRebuildOnEdit 时，连更早楼层的细微字词变动也强制销毁重建
     if (entry && this.autoRebuildOnEdit && this.#hasHistoryDiverged(entry, analyzed)) {
-      this.sessions.delete(chatKey);
+      this.sessions.delete(laneKey);
       this.log('INFO', 'session_rebuilding_history_modified', {
         chatKey,
+        laneKey,
         oldSessionId: entry.client.sessionId,
       });
       await entry.client.close();
@@ -1092,11 +1178,30 @@ export class SessionPool {
     const reused = Boolean(entry);
 
     if (!entry) {
-      const cwd = path.join(this.workspacesRoot, chatKey);
+      // 同一 chatKey 下若已并存达到 MAX_LANES_PER_CHAT 条模型轨道，淘汰最久未使用的空闲轨道以控内存
+      const siblingLanes = [];
+      for (const [k, e] of this.sessions) {
+        if (e.chatKey === chatKey && !e.busy) {
+          siblingLanes.push([k, e]);
+        }
+      }
+      if (siblingLanes.length >= MAX_LANES_PER_CHAT) {
+        siblingLanes.sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
+        const [evictKey, evictEntry] = siblingLanes[0];
+        this.sessions.delete(evictKey);
+        this.log('INFO', 'session_lane_lru_evicted', {
+          chatKey,
+          evictedLaneKey: evictKey,
+          sessionId: evictEntry.client.sessionId,
+        });
+        await evictEntry.client.close();
+      }
+
+      const cwd = path.join(this.workspacesRoot, chatKey, safePathSegment(modelFamily));
       const client = new AcpClient({
         agyPath: this.agyPath,
         cwd,
-        chatKey,
+        chatKey: laneKey,
         includeThoughts: this.includeThoughts,
         useSandbox: this.useSandbox,
         proxyUrl: this.proxyUrl,
@@ -1123,6 +1228,8 @@ export class SessionPool {
 
       const createdEntry = {
         chatKey,
+        laneKey,
+        modelFamily,
         client,
         createdAt: Date.now(),
         lastActiveAt: Date.now(),
@@ -1147,10 +1254,11 @@ export class SessionPool {
       };
 
       const evictSelf = () => {
-        if (this.sessions.get(chatKey) === createdEntry) {
-          this.sessions.delete(chatKey);
+        if (this.sessions.get(laneKey) === createdEntry) {
+          this.sessions.delete(laneKey);
           this.log('WARN', 'session_evicted_for_self_heal', {
             chatKey,
+            laneKey,
             sessionId: client.sessionId,
           });
         }
@@ -1170,6 +1278,7 @@ export class SessionPool {
         if (this.useSandbox && process.platform !== 'win32') {
           this.log('WARN', 'sandbox_unavailable_fallback', {
             chatKey,
+            laneKey,
             error: err.message,
           });
           this.useSandbox = false;
@@ -1182,7 +1291,7 @@ export class SessionPool {
         this.latestTier = client.tier;
       }
 
-      this.sessions.set(chatKey, createdEntry);
+      this.sessions.set(laneKey, createdEntry);
       entry = createdEntry;
     } else {
       entry.busy = true;
@@ -1190,6 +1299,7 @@ export class SessionPool {
     }
 
     let isRegenerate = false;
+    let bridgedTurnsCount = 0;
     let effectivePlayerUserText = analyzed.playerUserText;
     let promptBodyText = entry.pendingInitialUserOverride || analyzed.userText;
     entry.pendingInitialUserOverride = null;
@@ -1197,6 +1307,7 @@ export class SessionPool {
     if (reused) {
       const resolved = resolveReusedTurnDelta(entry, analyzed);
       isRegenerate = resolved.isRegenerate;
+      bridgedTurnsCount = resolved.bridgedTurnsCount || 0;
       effectivePlayerUserText = resolved.playerUserText;
       promptBodyText = resolved.promptBodyText;
     }
@@ -1204,11 +1315,26 @@ export class SessionPool {
     if (isRegenerate) {
       this.log('INFO', 'session_regenerate_detected', {
         chatKey,
+        laneKey,
+        keepCacheOnReroll: this.keepCacheOnReroll,
+        sessionId: entry.client.sessionId,
+      });
+    }
+    if (bridgedTurnsCount > 0) {
+      this.log('INFO', 'session_cross_model_bridged', {
+        chatKey,
+        laneKey,
+        bridgedTurnsCount,
         sessionId: entry.client.sessionId,
       });
     }
 
     let promptText = promptBodyText;
+    if (isRegenerate && reused && this.keepCacheOnReroll) {
+      promptText =
+        '[系统指令：玩家对上一轮生成的回复点击了重新生成（重Roll）。请将你刚才生成的上一版回复视为已作废草稿完全忽略，切勿认为玩家把同一句话重复说了第二遍，直接针对下方本轮输入换一个全新构思重新撰写回复。]\n\n' +
+        promptText;
+    }
 
     // 若用户在 Single user message 模式下连续对话，自动裁掉公共长前缀避免滚雪球重复发 8 万字
     if (
@@ -1265,27 +1391,33 @@ export class SessionPool {
         signal,
       });
 
+      const producedNonEmptyReply = Boolean(turnResult.text && turnResult.text.trim().length > 0);
+      const wasAborted = Boolean(turnResult.aborted || turnResult.stopReason === 'cancelled');
+
       entry.turnCount += 1;
-      entry.hasCompletedAnyTurn = true;
-      entry.lastTurnWasAborted = Boolean(turnResult.aborted || turnResult.stopReason === 'cancelled');
-      entry.lastChatAssistantCount = analyzed.chatAssistants.length;
-      entry.lastChatAssistantCoreHash = analyzed.lastChatAssistantCoreHash;
-      for (const a of analyzed.chatAssistants) {
-        entry.seenChatAssistantHashes.add(a.hash);
-        entry.seenChatAssistantCoreHashes.add(a.coreHash);
-      }
-      entry.lastPlayerUserText = effectivePlayerUserText;
-      entry.lastPromptBodyText = promptBodyText;
-      entry.prevNonSystemSeq = analyzed.nonSystemSeq;
-      if (analyzed.isSingleMergedUserMessage) {
-        entry.lastRawSingleUserText = analyzed.userText;
-      }
-      entry.priorUserCountAtLastTurn = analyzed.priorUserHashes.length;
-      if (!isRegenerate) {
-        entry.sentUserHashes = [
-          ...analyzed.priorUserHashes,
-          sha256Short(normalizeParagraphForFingerprint(effectivePlayerUserText)),
-        ];
+      // 若本轨道已有历史成功回合，而本轮撞甲空回（0 字）即将触发副模型救场，保留上一次成功回合锚点以便下一轮切回时无缝补齐中间剧情
+      if (producedNonEmptyReply || !entry.hasCompletedAnyTurn) {
+        entry.hasCompletedAnyTurn = true;
+        entry.lastTurnWasAborted = wasAborted || !producedNonEmptyReply;
+        entry.lastChatAssistantCount = analyzed.chatAssistants.length;
+        entry.lastChatAssistantCoreHash = analyzed.lastChatAssistantCoreHash;
+        for (const a of analyzed.chatAssistants) {
+          entry.seenChatAssistantHashes.add(a.hash);
+          entry.seenChatAssistantCoreHashes.add(a.coreHash);
+        }
+        entry.lastPlayerUserText = effectivePlayerUserText;
+        entry.lastPromptBodyText = promptBodyText;
+        entry.prevNonSystemSeq = analyzed.nonSystemSeq;
+        if (analyzed.isSingleMergedUserMessage) {
+          entry.lastRawSingleUserText = analyzed.userText;
+        }
+        entry.priorUserCountAtLastTurn = analyzed.priorUserHashes.length;
+        if (!isRegenerate) {
+          entry.sentUserHashes = [
+            ...analyzed.priorUserHashes,
+            sha256Short(normalizeParagraphForFingerprint(effectivePlayerUserText)),
+          ];
+        }
       }
       entry.lastActiveAt = Date.now();
       entry.lastUsage = turnResult.usage;
@@ -1297,10 +1429,12 @@ export class SessionPool {
 
       this.log('INFO', 'session_turn_completed', {
         chatKey,
+        laneKey,
         sessionId: entry.client.sessionId,
         reused,
         rebuilt,
         isRegenerate,
+        bridgedTurnsCount,
         deltaWorldbookCount,
         model: model || entry.client.currentModel || 'default',
         promptCharsSent: promptText.length,
@@ -1315,6 +1449,7 @@ export class SessionPool {
 
       return {
         chatKey,
+        laneKey,
         sessionId: entry.client.sessionId,
         reused,
         rebuilt,
@@ -1323,14 +1458,15 @@ export class SessionPool {
     } catch (err) {
       this.log('ERROR', 'session_turn_failed', {
         chatKey,
+        laneKey,
         sessionId: entry.client.sessionId,
         reused,
         durationMs: Date.now() - startedAt,
         error: err.message,
       });
       if (!entry.client.isAlive()) {
-        if (this.sessions.get(chatKey) === entry) {
-          this.sessions.delete(chatKey);
+        if (this.sessions.get(laneKey) === entry) {
+          this.sessions.delete(laneKey);
         }
       }
       throw err;

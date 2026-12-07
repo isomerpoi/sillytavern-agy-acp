@@ -248,7 +248,7 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.6')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.7')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
       }
     }
@@ -370,13 +370,14 @@
             const ctxUsed = s.contextWindow?.used ?? 0;
             const ctxSize = s.contextWindow?.size ?? 0;
             const ctxTxt = ctxSize > 0 ? `${formatNumber(ctxUsed)} / ${formatNumber(ctxSize)}` : '--';
+            const closeKey = s.laneKey || s.chatKey;
             return `
               <div class="agy-acp-session-item">
                 <div class="agy-acp-session-info">
                   <div><strong>${escapeHtml(s.model || 'default')}</strong> · ${s.turnCount} 轮 ${s.busy ? '（生成中）' : ''}</div>
                   <div class="agy-acp-session-id">key: ${escapeHtml(s.chatKey)} · 上下文: ${ctxTxt}</div>
                 </div>
-                <button type="button" class="agy-acp-btn danger agy-acp-close-one" data-chat-key="${escapeHtml(s.chatKey)}">关闭</button>
+                <button type="button" class="agy-acp-btn danger agy-acp-close-one" data-chat-key="${escapeHtml(closeKey)}">关闭</button>
               </div>
             `;
           })
@@ -399,6 +400,7 @@
       const inlineErrChk = document.getElementById('agy-acp-inline-errors');
       const wbDeltaChk = document.getElementById('agy-acp-wb-delta');
       const rewindRebuildChk = document.getElementById('agy-acp-rewind-rebuild');
+      const keepRerollChk = document.getElementById('agy-acp-keep-reroll-cache');
       const autoRebuildChk = document.getElementById('agy-acp-auto-rebuild');
       if (timeoutInput && document.activeElement !== timeoutInput) {
         timeoutInput.value = String(srvCfg.turnTimeoutSeconds ?? 300);
@@ -410,6 +412,7 @@
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
       if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
       if (rewindRebuildChk) rewindRebuildChk.checked = srvCfg.autoRebuildOnRewind !== false;
+      if (keepRerollChk) keepRerollChk.checked = Boolean(srvCfg.keepCacheOnReroll);
       if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
     }
 
@@ -591,7 +594,11 @@
             </label>
             <label class="checkbox_label" for="agy-acp-rewind-rebuild">
               <input id="agy-acp-rewind-rebuild" type="checkbox" checked />
-              <span>删楼 / 撤回改词 / 重Roll 时自动重置会话记忆（防记住已删剧情，正常续聊不破缓存）</span>
+              <span>删楼 / 撤回改词时自动重置会话记忆（防记住已删剧情，正常续聊不破缓存）</span>
+            </label>
+            <label class="checkbox_label" for="agy-acp-keep-reroll-cache">
+              <input id="agy-acp-keep-reroll-cache" type="checkbox" />
+              <span>纯点重 Roll 时保留会话省额度（自动加作废草稿防串戏指令，Pro 号推荐开启）</span>
             </label>
             <label class="checkbox_label" for="agy-acp-auto-rebuild">
               <input id="agy-acp-auto-rebuild" type="checkbox" />
@@ -650,6 +657,10 @@
 
     document.getElementById('agy-acp-rewind-rebuild')?.addEventListener('change', (e) => {
       pushServerConfig({ autoRebuildOnRewind: Boolean(e.target.checked) });
+    });
+
+    document.getElementById('agy-acp-keep-reroll-cache')?.addEventListener('change', (e) => {
+      pushServerConfig({ keepCacheOnReroll: Boolean(e.target.checked) });
     });
 
     document.getElementById('agy-acp-auto-rebuild')?.addEventListener('change', (e) => {

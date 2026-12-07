@@ -1,4 +1,4 @@
-# sillytavern-agy-acp (`v1.1.6`)
+# sillytavern-agy-acp (`v1.1.7`)
 
 一个**零第三方依赖**的 SillyTavern（酒馆）双栖扩展仓库（**服务端插件 + 配套前端额度与控制台扩展**）：通过 Google Antigravity CLI（`agy`）官方内置的 **ACP（Agent Client Protocol）** stdio JSON-RPC 协议，将本机已登录的 `agy` 暴露为仅限回环地址（`127.0.0.1:8770`）访问的 OpenAI 兼容端点，并在酒馆前端直接显示官方 5 小时 / 每周剩余额度进度条与重置倒计时。
 
@@ -97,7 +97,21 @@ https://github.com/isomerpoi/sillytavern-agy-acp
 
 1. 在 `SillyTavern/config.yaml` 开启 `listen: true` 与 `basicAuthMode: true` 并设置强密码。
 2. **局域网**：放行本机 TCP `8000`（仅限专用网络），手机连同 Wi-Fi 访问 `http://<电脑IP>:8000`。
-3. **外出远程**：电脑/VPS 与手机安装 **Tailscale** 登录同一账号，手机访问 `http://<100.x.y.z>:8000`（酒馆内的自定义端点仍填 `http://127.0.0.1:8770/v1/chat/completions`）。
+3. **外出远程**：电脑/VPS 与手机安装 **Tailscale** 登录同一账号，手机访问 `http://<100.x.y.z>:8000`（酒馆内的自定义端点仍填 `http://127.0.0.1:8770/v1`）。
+
+---
+
+## Docker 版酒馆连接方法（宿主机独立运行模式）
+
+酒馆官方 Docker 镜像默认是精简 Alpine 环境，不便直接装 `agy`。`v1.1.7+` 内置了宿主机独立桥脚本 `standalone.js`（同样死绑本机 `127.0.0.1:8770`，零第三方依赖）：
+
+1. 在你安装了官方 `agy` 并已登录的**宿主机**上，解压或克隆本仓库后直接运行：
+   ```bash
+   node standalone.js
+   ```
+2. 在 Docker 版酒馆的「自定义（兼容 OpenAI）」端点中填入：
+   - **Windows / macOS Docker Desktop**：`http://host.docker.internal:8770/v1`
+   - **Linux Docker（启动容器时加 `--network host` 或 `network_mode: host`）**：`http://127.0.0.1:8770/v1`
 
 ---
 
@@ -112,6 +126,7 @@ https://github.com/isomerpoi/sillytavern-agy-acp
 | `AGY_ACP_HEARTBEAT_SECONDS` | `10` | 流式 SSE 空包心跳间隔秒数 |
 | `AGY_ACP_INCLUDE_THOUGHTS` | `0` | 设为 `1` 将思考流拼入正文（也可在前端面板热切换） |
 | `AGY_ACP_INLINE_ERRORS` | `1` | 设为 `0` 关闭楼层内报错展示（改为返回 HTTP 502） |
+| `AGY_ACP_KEEP_REROLL_CACHE` | `0` | 设为 `1` 开启纯重 Roll 保缓存省额度模式（也可在前端面板勾选） |
 | `AGY_ACP_PROXY` | 留空 | 为 `agy` 子进程单独指定代理（如 `http://127.0.0.1:7890`；也可直接在前端面板填写并持久化保存，无需开启 TUN 模式） |
 
 ---
