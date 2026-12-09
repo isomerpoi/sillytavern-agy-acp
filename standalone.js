@@ -16,7 +16,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const VERSION = '1.1.7';
+const VERSION = '1.1.8';
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(ROOT_DIR, 'agy-acp.log');
 const WORKSPACES_ROOT = path.join(ROOT_DIR, 'workspaces');

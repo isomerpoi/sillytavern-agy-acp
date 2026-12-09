@@ -248,7 +248,7 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.7')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.8')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
       }
     }

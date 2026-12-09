@@ -1,12 +1,12 @@
-// ACP 会话池 v1.1.7：三区解析 + 有状态前后缀差分 + 按模型底座分轨保主缓存（兼容副模型救场）+ 可选重Roll保缓存模式
+// ACP 会话池 v1.1.8：三区解析 + 有状态前后缀差分 + hide 滑窗会话指纹继承保缓存 + 数据库表格按行增量 + 按模型底座分轨保主缓存
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
 import { AcpClient, DEFAULT_AGY_PATH, normalizeProxyUrl } from './acp.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
-const MAX_DELTA_SEGMENT_CHARS = 4000;
-const MAX_DELTA_TOTAL_CHARS = 6000;
+const MAX_DELTA_SEGMENT_CHARS = 8000;
+const MAX_DELTA_TOTAL_CHARS = 12000;
 // 复用会话时允许随本轮用户输入附带的尾部固定锚点总字数上限（覆盖卢克之光 231 字 + 尾部格式/CoT 规则，同时避免万字静态块重复刷屏）
 const MAX_TAIL_ANCHOR_REPEAT_CHARS = 3500;
 // 同一对话最多并存的不同模型底座轨道数（主模型 + 副模型救场各占一轨，互不顶掉缓存，超出自动淘汰最久未用轨）
@@ -63,6 +63,44 @@ function splitIntoParagraphs(text) {
     .split(/\n{2,}/)
     .map((p) => p.trim())
     .filter((p) => p.length >= 8);
+}
+
+/**
+ * 若段落是标准 Markdown 表格（含表头、分隔线与数据行），拆分为 `{ headerKey, headerLines, dataRows }`，
+ * 使记忆表格/数据库插件（如 st-memory-enhancement）更新单行时仅增量发送「表头 + 新增/变更行」，
+ * 避免每轮重复注入整张数千字大表并彻底突破超长单表体积上限。
+ * @param {string} para
+ * @returns {{ headerKey: string, headerLines: string[], dataRows: string[] } | null}
+ */
+function parseMarkdownTableParagraph(para) {
+  const lines = String(para || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 3) return null;
+
+  const isPipeRow = (line) => line.startsWith('|') && line.endsWith('|') && line.length >= 3;
+  const isSeparatorRow = (line) =>
+    isPipeRow(line) && /^\|[\s:|-]+\|$/.test(line) && line.includes('-');
+
+  const sepIdx = lines.findIndex(isSeparatorRow);
+  if (sepIdx < 1 || sepIdx > 4 || !isPipeRow(lines[sepIdx - 1])) {
+    return null;
+  }
+
+  const headerLines = lines.slice(0, sepIdx + 1);
+  const tailLines = lines.slice(sepIdx + 1);
+  const dataRows = tailLines.filter(isPipeRow);
+  if (dataRows.length === 0 || tailLines.length - dataRows.length > 1) {
+    return null;
+  }
+
+  const headerKey = normalizeParagraphForFingerprint(headerLines.join('\n'));
+  return { headerKey, headerLines, dataRows };
+}
+
+function makeTableRowFingerprint(headerKey, rowLine) {
+  return sha256Short(`tblrow|${headerKey}|${normalizeParagraphForFingerprint(rowLine)}`);
 }
 
 function longestCommonPrefixLength(a, b) {
@@ -478,7 +516,7 @@ export function analyzeMessages(messages) {
  * 2. 提取剥除 `<think>` / `<details>` / 代码块状态栏后的纯正文核心指纹 `coreHash`，防止 `min_depth` 状态栏正则在删楼后改变旧楼层哈希骗过检测；
  * 3. 若历史 `assistant` 楼层数持平或减少（`currCount <= prevCount`），仅当「上一轮末尾楼层完好退居当前倒数第二楼且末尾是全新楼层」（即 `hide` 插件隐藏顶部旧楼层）时放行保缓存；任何删后面楼层从中间玩、撤回改词、重 Roll 均 100% 返回 `false` 触发重建。
  */
-export function didTimelineAdvance(entry, analyzed) {
+export function didTimelineAdvance(entry, analyzed, siblingKnownCores = null) {
   if (!entry || !entry.hasCompletedAnyTurn) {
     return true;
   }
@@ -501,12 +539,24 @@ export function didTimelineAdvance(entry, analyzed) {
   const isAlreadySeenFloor =
     Boolean(seenFull?.has(currLast.hash)) || Boolean(seenCore?.has(currLast.coreHash));
 
+  const matchesCrossModelReturn = () => {
+    if (!entry.lastGeneratedReplyCoreHash || !siblingKnownCores || siblingKnownCores.size === 0) {
+      return false;
+    }
+    const ownReplyIdx = currAsst.findIndex((a) => a.coreHash === entry.lastGeneratedReplyCoreHash);
+    if (ownReplyIdx < 0 || ownReplyIdx >= currAsst.length - 1) {
+      return false;
+    }
+    const trailing = currAsst.slice(ownReplyIdx + 1);
+    return trailing.every((a) => siblingKnownCores.has(a.coreHash));
+  };
+
   if (currAsst.length > prevCount) {
-    // 楼层数增长（常规续聊 N -> N+1）：校验上一轮末尾楼层仍完好保留在原位或倒数第二位
+    // 楼层数增长（常规续聊 N -> N+1）：校验上一轮末尾楼层仍完好保留在原位、倒数第二位或副模型救场衔接链上
     if (prevCount > 0 && prevLastCore) {
       const atPrevSlot = currAsst[prevCount - 1]?.coreHash === prevLastCore;
       const atSecondLast = currAsst[currAsst.length - 2]?.coreHash === prevLastCore;
-      if (!atPrevSlot && !atSecondLast) {
+      if (!atPrevSlot && !atSecondLast && !matchesCrossModelReturn()) {
         return false;
       }
     }
@@ -518,19 +568,25 @@ export function didTimelineAdvance(entry, analyzed) {
   }
 
   // 楼层数未增长（currAsst.length <= prevCount）：
-  // 唯一合法推进场景是 `hide` 插件隐藏了顶部早期楼层，同时底部新增了一楼回复 =>
-  // 此时末尾必须是全新未见过的楼层，且上一轮末尾楼层必须完好位于倒数第二楼！
+  // 合法推进场景是 `hide` 插件（单楼滑窗或自动总结后批量隐藏早期旧楼层）同时底部新增了最新回复
   if (isAlreadySeenFloor) {
     return false;
   }
   if (prevCount > 0 && prevLastCore) {
-    if (currAsst.length < 2) {
-      return false;
+    if (currAsst.length >= 2 && currAsst[currAsst.length - 2]?.coreHash === prevLastCore) {
+      return true;
     }
-    if (currAsst[currAsst.length - 2]?.coreHash !== prevLastCore) {
-      return false;
+    if (
+      currAsst.length === 1 &&
+      entry.lastGeneratedReplyCoreHash &&
+      currAsst[0]?.coreHash === entry.lastGeneratedReplyCoreHash
+    ) {
+      return true;
     }
-    return true;
+    if (matchesCrossModelReturn()) {
+      return true;
+    }
+    return false;
   }
 
   return false;
@@ -614,27 +670,32 @@ export function resolveReusedTurnDelta(entry, analyzed) {
   const tailSuffix = curr.slice(curr.length - suffixLen);
 
   // 3. 定位中间切片 `delta` 中的历史 assistant 楼层：
-  //    - 常规单模型续聊（新增 assistant 楼层 <= 1）：直接跳过至最后一条历史 assistant，后面即为本轮新输入；
-  //    - 跨模型分轨回归（如上一轮触发了卢克「副模型救场」，当前主模型轨道跳过了中间 M 轮）：
-  //      跳过第一条属于本轨道自己上次生成的 assistant，把中间由副模型生成的回合组装为衔接块一并补给主模型！
+  //    - 过滤掉 `hide` 滑窗平移引起的已见旧楼层，提取真正自本轨道上一轮以来新出现的 assistant 楼层 `unseenChatAsstIndicesInDelta`；
+  //    - 常规单模型续聊（新出现 assistant <= 1）：直接跳过至最后一条历史 assistant，后面即为本轮新输入；
+  //    - 跨模型分轨回归（不论是否开启 `hide` 滑窗，新出现 assistant >= 2）：
+  //      第一条新出现 assistant 是本轨道上次生成的回复，其后至 `deltaLastChatAsstIdx` 均由副模型救场生成，自动组装为剧情同步块补给主模型！
   const chatAsstIndicesInDelta = [];
+  const unseenChatAsstIndicesInDelta = [];
   for (let i = 0; i < delta.length; i++) {
     if (delta[i].role === 'assistant' && !delta[i].isPostHistory && !delta[i].isPreHistory) {
       chatAsstIndicesInDelta.push(i);
+      const itemCoreHash = computeCoreNarrativeHash(delta[i].text);
+      const alreadySeen =
+        Boolean(entry.seenChatAssistantHashes?.has(delta[i].hash)) ||
+        Boolean(entry.seenChatAssistantCoreHashes?.has(itemCoreHash));
+      if (!alreadySeen) {
+        unseenChatAsstIndicesInDelta.push(i);
+      }
     }
   }
 
   const deltaLastChatAsstIdx =
     chatAsstIndicesInDelta.length > 0 ? chatAsstIndicesInDelta[chatAsstIndicesInDelta.length - 1] : -1;
-  const asstFloorGrowth =
-    (Array.isArray(analyzed.chatAssistants) ? analyzed.chatAssistants.length : 0) -
-    (entry.lastChatAssistantCount ?? 0);
 
   let bridgedBlock = '';
   let bridgedTurnsCount = 0;
-  if (asstFloorGrowth >= 2 && chatAsstIndicesInDelta.length >= 2) {
-    // 第一条 chatAsstIndicesInDelta[0] 是本轨道自己上一次成功生成的回复，其后至 deltaLastChatAsstIdx 均由副模型轨道在中间轮次生成
-    const startIdx = chatAsstIndicesInDelta[0] + 1;
+  if (unseenChatAsstIndicesInDelta.length >= 2) {
+    const startIdx = unseenChatAsstIndicesInDelta[0] + 1;
     const missedSlice = delta.slice(startIdx, deltaLastChatAsstIdx + 1).filter((x) => !x.isPostHistory && !x.isPreHistory);
     if (missedSlice.length > 0) {
       bridgedTurnsCount = missedSlice.filter((x) => x.role === 'assistant').length;
@@ -738,6 +799,8 @@ export class SessionPool {
 
     /** @type {Map<string, any>} */
     this.sessions = new Map();
+    /** @type {Map<string, Set<string>>} */
+    this.chatLineageCores = new Map();
     /** @type {Map<string, Promise<unknown>>} */
     this.chatQueues = new Map();
     /** @type {Promise<unknown>} */
@@ -837,10 +900,18 @@ export class SessionPool {
     return this.#runWithGlobalLock(async () => {
       const targets = [];
       if (targetKey) {
+        const affectedChatKeys = new Set();
         for (const [key, entry] of this.sessions) {
           if (key === targetKey || entry.chatKey === targetKey) {
             this.sessions.delete(key);
+            affectedChatKeys.add(entry.chatKey);
             targets.push(entry);
+          }
+        }
+        for (const ck of affectedChatKeys) {
+          const stillHasLane = [...this.sessions.values()].some((e) => e.chatKey === ck);
+          if (!stillHasLane) {
+            this.chatLineageCores.delete(ck);
           }
         }
       } else {
@@ -848,6 +919,7 @@ export class SessionPool {
           targets.push(entry);
         }
         this.sessions.clear();
+        this.chatLineageCores.clear();
       }
 
       await Promise.allSettled(targets.map((entry) => entry.client.close()));
@@ -864,12 +936,14 @@ export class SessionPool {
       return Promise.reject(new Error('SessionPool has been shut down'));
     }
 
-    const chatKey = computeChatKey(messages);
+    const rawChatKey = computeChatKey(messages);
+    const analyzed = analyzeMessages(messages);
+    const queueChatKey = this.#resolveChatKey(rawChatKey, analyzed, true);
 
     const task = async () => {
       if (signal?.aborted) {
         return {
-          chatKey,
+          chatKey: queueChatKey,
           text: '',
           stopReason: 'cancelled',
           finishReason: 'stop',
@@ -881,20 +955,20 @@ export class SessionPool {
       }
 
       return this.#runWithGlobalLock(() =>
-        this.#executeTurn(chatKey, messages, model, { onStart, onChunk, signal }),
+        this.#executeTurn(rawChatKey, analyzed, model, { onStart, onChunk, signal }),
       );
     };
 
-    const prevChatChain = this.chatQueues.get(chatKey) || Promise.resolve();
+    const prevChatChain = this.chatQueues.get(queueChatKey) || Promise.resolve();
     const nextChatChain = prevChatChain.then(task, task);
     const trackedChain = nextChatChain
       .catch(() => {})
       .finally(() => {
-        if (this.chatQueues.get(chatKey) === trackedChain) {
-          this.chatQueues.delete(chatKey);
+        if (this.chatQueues.get(queueChatKey) === trackedChain) {
+          this.chatQueues.delete(queueChatKey);
         }
       });
-    this.chatQueues.set(chatKey, trackedChain);
+    this.chatQueues.set(queueChatKey, trackedChain);
 
     return nextChatChain;
   }
@@ -913,6 +987,10 @@ export class SessionPool {
     for (const [laneKey, entry] of expired) {
       if (this.sessions.get(laneKey) !== entry) continue;
       this.sessions.delete(laneKey);
+      const stillHasLane = [...this.sessions.values()].some((e) => e.chatKey === entry.chatKey);
+      if (!stillHasLane) {
+        this.chatLineageCores.delete(entry.chatKey);
+      }
       this.log('INFO', 'session_idle_reaped', {
         chatKey: entry.chatKey,
         laneKey,
@@ -968,6 +1046,7 @@ export class SessionPool {
 
     const entries = [...this.sessions.values()];
     this.sessions.clear();
+    this.chatLineageCores.clear();
 
     await Promise.allSettled(entries.map((entry) => entry.client.close()));
     this.log('INFO', 'session_pool_closed', { closedCount: entries.length });
@@ -1066,7 +1145,137 @@ export class SessionPool {
   }
 
   /**
-   * 按段落级去重提取真正新增的小体积动态世界书片段，绝不重复注入带时间戳微变的大段主预设。
+   * 解析当前请求所属的真实会话 `chatKey`：
+   * 1. 若表面 `rawChatKey`（基于当前可见首楼计算）在会话池中已有活跃轨道，直接命中；
+   * 2. 若因 `hide` 自动隐藏旧楼层 / 总结滑窗隐藏了首楼开场白导致表面 `rawChatKey` 每轮漂移，
+   *    通过比对当前可见历史 `assistant` 楼层的 `coreHash` 链是否与某个活跃会话已知楼层连续衔接，
+   *    自动继承原会话 `chatKey`，确保开启 `hide` 滑窗聊百层也能全程维持单进程与 85%+ 缓存命中。
+   * @param {string} rawChatKey
+   * @param {ReturnType<typeof analyzeMessages>} analyzed
+   * @param {boolean} [silent]
+   * @returns {string}
+   */
+  #resolveChatKey(rawChatKey, analyzed, silent = false) {
+    for (const entry of this.sessions.values()) {
+      if (entry.chatKey === rawChatKey && entry.client.isAlive()) {
+        return rawChatKey;
+      }
+    }
+
+    const currAsst = Array.isArray(analyzed?.chatAssistants) ? analyzed.chatAssistants : [];
+    if (this.sessions.size === 0 || currAsst.length === 0) {
+      return rawChatKey;
+    }
+
+    /** @type {Map<string, { knownCores: Set<string>, lastAsstCores: Set<string>, lastGenCores: Set<string>, lastActiveAt: number }>} */
+    const candidates = new Map();
+    for (const entry of this.sessions.values()) {
+      if (!entry.client.isAlive()) continue;
+      let group = candidates.get(entry.chatKey);
+      if (!group) {
+        group = {
+          knownCores: new Set(this.chatLineageCores.get(entry.chatKey) || []),
+          lastAsstCores: new Set(),
+          lastGenCores: new Set(),
+          lastActiveAt: 0,
+        };
+        candidates.set(entry.chatKey, group);
+      }
+      if (entry.seenChatAssistantCoreHashes) {
+        for (const h of entry.seenChatAssistantCoreHashes) {
+          group.knownCores.add(h);
+        }
+      }
+      if (entry.lastChatAssistantCoreHash) {
+        group.knownCores.add(entry.lastChatAssistantCoreHash);
+        group.lastAsstCores.add(entry.lastChatAssistantCoreHash);
+      }
+      if (entry.lastGeneratedReplyCoreHash) {
+        group.knownCores.add(entry.lastGeneratedReplyCoreHash);
+        group.lastGenCores.add(entry.lastGeneratedReplyCoreHash);
+      }
+      if (entry.lastActiveAt > group.lastActiveAt) {
+        group.lastActiveAt = entry.lastActiveAt;
+      }
+    }
+
+    let bestChatKey = null;
+    let bestScore = -1;
+    let bestActiveAt = -1;
+
+    for (const [candidateKey, group] of candidates) {
+      // 1) 正向滑窗推进：前 N-1 层全部属于已知楼层（末尾第 N 层为刚生成的新楼层）
+      const forwardMatch =
+        currAsst.length >= 2 && currAsst.slice(0, -1).every((a) => group.knownCores.has(a.coreHash));
+      // 2) 反向滑窗回退（删掉底部楼层后 hide 重新露出顶部更早旧楼层）、重 Roll 或单楼滑窗：
+      //    从首个命中的已知楼层起直至最末尾楼层构成连续非空已知后缀（同时杜绝同卡分叉分支 [A1, B2, B3] 误匹配）
+      const firstKnownIdx = currAsst.findIndex((a) => group.knownCores.has(a.coreHash));
+      const backwardSuffixMatch =
+        firstKnownIdx >= 0 && currAsst.slice(firstKnownIdx).every((a) => group.knownCores.has(a.coreHash));
+
+      if (!forwardMatch && !backwardSuffixMatch) continue;
+
+      let matchedCount = 0;
+      for (const a of currAsst) {
+        if (group.knownCores.has(a.coreHash)) {
+          matchedCount += 1;
+        }
+      }
+      const lastFloor = currAsst[currAsst.length - 1];
+      const secondLastFloor = currAsst.length >= 2 ? currAsst[currAsst.length - 2] : null;
+      let score = matchedCount * 10;
+      if (group.lastGenCores.has(lastFloor.coreHash)) {
+        score += 5;
+      }
+      if (secondLastFloor && group.lastAsstCores.has(secondLastFloor.coreHash)) {
+        score += 3;
+      }
+
+      if (score > bestScore || (score === bestScore && group.lastActiveAt > bestActiveAt)) {
+        bestScore = score;
+        bestActiveAt = group.lastActiveAt;
+        bestChatKey = candidateKey;
+      }
+    }
+
+    if (bestChatKey && bestChatKey !== rawChatKey) {
+      if (!silent) {
+        this.log('INFO', 'session_sliding_window_key_inherited', {
+          rawChatKey,
+          inheritedChatKey: bestChatKey,
+          visibleAssistantFloors: currAsst.length,
+        });
+      }
+      return bestChatKey;
+    }
+
+    return rawChatKey;
+  }
+
+  /**
+   * 收集同一 `chatKey` 下其他模型轨道（如副模型救场轨道）已知/刚生成的楼层 `coreHash`。
+   * @param {string} chatKey
+   * @param {string} excludeLaneKey
+   * @returns {Set<string>}
+   */
+  #collectSiblingKnownCores(chatKey, excludeLaneKey) {
+    const out = new Set();
+    for (const [key, entry] of this.sessions) {
+      if (key === excludeLaneKey || entry.chatKey !== chatKey) continue;
+      if (entry.seenChatAssistantCoreHashes) {
+        for (const h of entry.seenChatAssistantCoreHashes) {
+          out.add(h);
+        }
+      }
+      if (entry.lastGeneratedReplyCoreHash) {
+        out.add(entry.lastGeneratedReplyCoreHash);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 按段落级（以及 Markdown 记忆表格按行级）去重提取真正新增的动态世界书/总结片段，绝不重复注入带时间戳微变的大段主预设。
    */
   #extractWorldbookDelta(entry, systemSegments) {
     const freshParagraphs = [];
@@ -1078,7 +1287,29 @@ export class SessionPool {
         if (entry.knownParagraphHashes.has(fp)) continue;
         entry.knownParagraphHashes.add(fp);
 
-        // 单段超过 4000 字通常是合并后的大预设块被动态宏改写，跳过以防污染上下文
+        // 若是记忆表格/数据库插件的 Markdown 表格，仅抽取「表头 + 本轮新增或变更行」，省额度且突破整表字数上限
+        const table = parseMarkdownTableParagraph(para);
+        if (table) {
+          const changedRows = [];
+          for (const row of table.dataRows) {
+            const rowFp = makeTableRowFingerprint(table.headerKey, row);
+            if (entry.knownParagraphHashes.has(rowFp)) continue;
+            entry.knownParagraphHashes.add(rowFp);
+            changedRows.push(row);
+          }
+          if (changedRows.length === 0) {
+            continue;
+          }
+          const compactTable = [...table.headerLines, ...changedRows].join('\n');
+          if (compactTable.length > MAX_DELTA_SEGMENT_CHARS) {
+            continue;
+          }
+          totalChars += compactTable.length;
+          freshParagraphs.push(compactTable);
+          continue;
+        }
+
+        // 单段超过上限通常是合并后的大预设块被动态宏改写，跳过以防污染上下文
         if (para.length > MAX_DELTA_SEGMENT_CHARS) {
           continue;
         }
@@ -1106,7 +1337,8 @@ export class SessionPool {
     };
   }
 
-  async #executeTurn(chatKey, messages, model, { onStart, onChunk, signal }) {
+  async #executeTurn(rawChatKey, analyzed, model, { onStart, onChunk, signal }) {
+    const chatKey = this.#resolveChatKey(rawChatKey, analyzed, false);
     if (signal?.aborted) {
       return {
         chatKey,
@@ -1121,7 +1353,6 @@ export class SessionPool {
     }
 
     const startedAt = Date.now();
-    const analyzed = analyzeMessages(messages);
 
     if (analyzed.isSingleMergedUserMessage) {
       this.addWarning(
@@ -1147,7 +1378,8 @@ export class SessionPool {
     //    - 若是纯重 Roll 且用户开启了 `keepCacheOnReroll`（Pro 省额度模式），保留活会话继续吃 85% 缓存并附带防串戏指令；
     //    - 否则只要发生删楼、改词重发、或未开启重 Roll 保缓存模式时的重 Roll，立即销毁重建干净会话。
     if (entry && !(pureReroll && this.keepCacheOnReroll)) {
-      if (this.autoRebuildOnRewind && !didTimelineAdvance(entry, analyzed)) {
+      const siblingKnownCores = this.#collectSiblingKnownCores(chatKey, laneKey);
+      if (this.autoRebuildOnRewind && !didTimelineAdvance(entry, analyzed, siblingKnownCores)) {
         this.sessions.delete(laneKey);
         this.log('INFO', 'session_rebuilding_timeline_rewound', {
           chatKey,
@@ -1212,6 +1444,12 @@ export class SessionPool {
       for (const seg of analyzed.systemSegments) {
         for (const para of splitIntoParagraphs(seg)) {
           knownParagraphHashes.add(sha256Short(normalizeParagraphForFingerprint(para)));
+          const table = parseMarkdownTableParagraph(para);
+          if (table) {
+            for (const row of table.dataRows) {
+              knownParagraphHashes.add(makeTableRowFingerprint(table.headerKey, row));
+            }
+          }
         }
       }
 
@@ -1240,6 +1478,7 @@ export class SessionPool {
         priorUserCountAtLastTurn: 0,
         lastChatAssistantCount: analyzed.chatAssistants.length,
         lastChatAssistantCoreHash: analyzed.lastChatAssistantCoreHash,
+        lastGeneratedReplyCoreHash: null,
         seenChatAssistantHashes: new Set(analyzed.chatAssistantHashes),
         seenChatAssistantCoreHashes: new Set(analyzed.chatAssistants.map((a) => a.coreHash)),
         hasCompletedAnyTurn: false,
@@ -1401,9 +1640,19 @@ export class SessionPool {
         entry.lastTurnWasAborted = wasAborted || !producedNonEmptyReply;
         entry.lastChatAssistantCount = analyzed.chatAssistants.length;
         entry.lastChatAssistantCoreHash = analyzed.lastChatAssistantCoreHash;
+        let lineage = this.chatLineageCores.get(chatKey);
+        if (!lineage) {
+          lineage = new Set();
+          this.chatLineageCores.set(chatKey, lineage);
+        }
+        if (producedNonEmptyReply) {
+          entry.lastGeneratedReplyCoreHash = computeCoreNarrativeHash(turnResult.text);
+          lineage.add(entry.lastGeneratedReplyCoreHash);
+        }
         for (const a of analyzed.chatAssistants) {
           entry.seenChatAssistantHashes.add(a.hash);
           entry.seenChatAssistantCoreHashes.add(a.coreHash);
+          lineage.add(a.coreHash);
         }
         entry.lastPlayerUserText = effectivePlayerUserText;
         entry.lastPromptBodyText = promptBodyText;
