@@ -230,8 +230,10 @@ export function humanizeAgyError(err) {
 
   if (/429|resource_exhausted|quota|too many requests|rate[_\s-]?limit/i.test(combined)) {
     return (
-      '[AGY 提示：当前模型额度用尽或点太快了（429）]\n' +
-      '该模型分组的 5 小时额度或周额度已见底（或者短时间连点过快）。可以看一下聊天框上方的额度条：如果 Gemini 组用完了可先切去 Claude 组（或反过来），否则等倒计时重置后再聊。' +
+      '[AGY 提示：触发速率限制或模型额度见底（429）]\n' +
+      '常见原因有两种：\n' +
+      '1. 若「空卡能出、挂大预设+角色卡报 429」：单次发送数万字设定触发了该账号（常见于免费白号）或高档位模型的单分钟输入 Token 峰值限流（TPM），或有后台插件在并发偷跑请求——建议切到 -low 档位模型、调小上下文长度并关闭函数调用/后台自动插件；\n' +
+      '2. 该模型组的 5 小时或每周额度已用尽——可打开 http://127.0.0.1:8770/ 查看额度条，临时切另一模型组或等重置。' +
       rawSuffix
     );
   }
@@ -370,7 +372,7 @@ export function createBridgeServer({
 
   const handleDashboardRoute = dashboardOptions
     ? createDashboardHandler({
-        version: dashboardOptions.version || '1.1.10',
+        version: dashboardOptions.version || '1.1.11',
         host,
         port,
         sessionPool,

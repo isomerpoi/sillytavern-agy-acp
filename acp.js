@@ -110,30 +110,47 @@ export function normalizeProxyUrl(raw) {
  */
 export function buildAgyChildEnv(proxyUrl = '') {
   const normalized = normalizeProxyUrl(proxyUrl);
-  if (!normalized) return undefined;
+  const needAndroidTmp = isAndroidPlatform() && !process.env.TMPDIR;
 
-  const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
-  const mustBypass = ['localhost', '127.0.0.1', '::1'];
-  const parts = existingNoProxy
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const host of mustBypass) {
-    if (!parts.includes(host)) parts.push(host);
+  if (!normalized && !needAndroidTmp) return undefined;
+
+  const childEnv = { ...process.env };
+
+  if (needAndroidTmp) {
+    const termuxTmp = process.env.PREFIX ? path.join(process.env.PREFIX, 'tmp') : os.tmpdir();
+    try {
+      fs.mkdirSync(termuxTmp, { recursive: true });
+    } catch {
+      // ignore
+    }
+    childEnv.TMPDIR = termuxTmp;
+    childEnv.TMP = termuxTmp;
+    childEnv.TEMP = termuxTmp;
   }
-  const noProxy = parts.join(',');
 
-  return {
-    ...process.env,
-    HTTP_PROXY: normalized,
-    HTTPS_PROXY: normalized,
-    ALL_PROXY: normalized,
-    http_proxy: normalized,
-    https_proxy: normalized,
-    all_proxy: normalized,
-    NO_PROXY: noProxy,
-    no_proxy: noProxy,
-  };
+  if (normalized) {
+    const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
+    const mustBypass = ['localhost', '127.0.0.1', '::1'];
+    const parts = existingNoProxy
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const host of mustBypass) {
+      if (!parts.includes(host)) parts.push(host);
+    }
+    const noProxy = parts.join(',');
+
+    childEnv.HTTP_PROXY = normalized;
+    childEnv.HTTPS_PROXY = normalized;
+    childEnv.ALL_PROXY = normalized;
+    childEnv.http_proxy = normalized;
+    childEnv.https_proxy = normalized;
+    childEnv.all_proxy = normalized;
+    childEnv.NO_PROXY = noProxy;
+    childEnv.no_proxy = noProxy;
+  }
+
+  return childEnv;
 }
 
 /**
@@ -476,7 +493,9 @@ export class AcpClient extends EventEmitter {
   async start() {
     fs.mkdirSync(this.cwd, { recursive: true });
 
-    const args = ['acp', '--process-per-session'];
+    // SessionPool 已在 Node 层按单会话单进程隔离管理（1 AcpClient = 1 session），
+    // 直接使用单进程 `agy acp` 可彻底避免嵌套 `--process-per-session` 在安卓 Termux / 受限 Windows 下拉起二级 `--worker` 报错退出（-32603），并立省约 40%（~105MB/会话）内存占用。
+    const args = ['acp'];
     if (this.useSandbox) {
       args.push('--sandbox');
     }

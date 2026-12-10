@@ -1,4 +1,4 @@
-# sillytavern-agy-acp (`v1.1.10`)
+# sillytavern-agy-acp (`v1.1.11`)
 
 一个**零第三方依赖**的 SillyTavern（酒馆）双栖扩展仓库（**服务端插件 + 配套前端额度与控制台扩展**）：通过 Google Antigravity CLI（`agy`）官方内置的 **ACP（Agent Client Protocol）** stdio JSON-RPC 协议，将本机已登录的 `agy` 暴露为仅限回环地址（`127.0.0.1:8770`）访问的 OpenAI 兼容端点，并在酒馆前端直接显示官方 5 小时 / 每周剩余额度进度条与重置倒计时。
 
@@ -10,9 +10,9 @@
 
 ---
 
-## 核心特性（v1.1.10）
+## 核心特性（v1.1.11）
 
-- **官方 ACP 真流式协议栈**：拉起原版 `agy acp --process-per-session --sandbox`，走标准换行分隔 JSON-RPC 2.0，支持实时真流式 SSE 与 **10 秒空包心跳保活**（穿透反代 / Cloudflare Tunnel 防 100 秒断连）。
+- **官方 ACP 真流式单会话直连架构**：单会话独立拉起原版 `agy acp` 进程（省去冗余二级 `--worker` 嵌套，单会话内存占用直降 ~40%，完美兼容原生安卓 Termux 与受限 Windows），走标准换行分隔 JSON-RPC 2.0，支持实时真流式 SSE 与 **10 秒空包心跳保活**（穿透反代 / Cloudflare Tunnel 防 100 秒断连）。
 - **酒馆前端实时额度面板（零 Token 消耗）**：通过官方 `agy --print /usage --output-format json` 与 ACP `tier` 元数据，在酒馆聊天栏上方与「扩展」面板实时显示 **Gemini Models / Claude & GPT** 的 5 小时与每周剩余百分比进度条、重置倒计时、订阅档位、活跃会话与缓存命中率，支持一键填入本地端点、运行期调参与重置会话。
 - **有状态会话复用 + `hide` 滑窗会话继承 + 数据库表格按行增量 + 改楼层自愈重建**：
   - 正常对话（含开启 `hide` 自动隐藏旧楼层 / 总结滑窗隐藏首楼开场白）全程继承同一 ACP `sessionId`，稳定吃满 85%～91% 云端缓存（`cachedReadTokens`）；

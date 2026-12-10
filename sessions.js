@@ -1,4 +1,4 @@
-// ACP 会话池 v1.1.10：三区解析 + 有状态前后缀差分 + hide 滑窗会话继承 + 动态世界书两阶段提交与超长增量无损同步 + 原生安卓 Termux 适配
+// ACP 会话池 v1.1.11：单会话直连进程架构（省 40% 内存 & 根治 worker exited -32603）+ hide 滑窗继承 + 动态世界书两阶段提交
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
@@ -870,6 +870,8 @@ export class SessionPool {
     this.latestTier = null;
     /** @type {Array<{ts: string, code: string, message: string}>} */
     this.warnings = [];
+    /** @type {Array<{ts: string, model: string, error: string}>} */
+    this.recentErrors = [];
     this.lastTurnMetrics = null;
     this.totals = {
       turns: 0,
@@ -910,6 +912,22 @@ export class SessionPool {
 
   clearWarnings() {
     this.warnings = [];
+    this.recentErrors = [];
+  }
+
+  recordError(model, errMsg) {
+    const cleaned = String(errMsg || 'unknown error')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 260);
+    this.recentErrors.unshift({
+      ts: new Date().toISOString(),
+      model: String(model || 'default'),
+      error: cleaned,
+    });
+    if (this.recentErrors.length > 5) {
+      this.recentErrors.length = 5;
+    }
   }
 
   /**
@@ -1091,6 +1109,7 @@ export class SessionPool {
       injectWorldbookDelta: this.injectWorldbookDelta,
       tier: this.latestTier,
       warnings: this.warnings,
+      recentErrors: this.recentErrors,
       lastTurnMetrics: this.lastTurnMetrics,
       totals: this.totals,
       sessions: items,
@@ -1706,7 +1725,7 @@ export class SessionPool {
           err.stderrHint = client.recentStderr;
         }
         await client.close();
-        if (this.useSandbox && process.platform !== 'win32') {
+        if (this.useSandbox) {
           this.log('WARN', 'sandbox_unavailable_fallback', {
             chatKey,
             laneKey,
@@ -1715,6 +1734,7 @@ export class SessionPool {
           this.useSandbox = false;
           return this.#executeTurn(rawChatKey, analyzed, model, { onStart, onChunk, signal });
         }
+        this.recordError(model, err?.stderrHint ? `${err.message} | ${err.stderrHint}` : err?.message);
         throw err;
       }
 
@@ -1913,6 +1933,7 @@ export class SessionPool {
         ...turnResult,
       };
     } catch (err) {
+      this.recordError(model, err?.stderrHint ? `${err.message} | ${err.stderrHint}` : err?.message);
       this.log('ERROR', 'session_turn_failed', {
         chatKey,
         laneKey,

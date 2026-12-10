@@ -16,7 +16,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.1.10';
+const PLUGIN_VERSION = '1.1.11';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(PLUGIN_DIR, 'runtime-config.json');

@@ -406,9 +406,17 @@ function buildDashboardHtml(version, host, port) {
           Number(tot.inputTokens || 0).toLocaleString() + ' / ' + Number(tot.outputTokens || 0).toLocaleString();
 
         const warns = pool.warnings || [];
-        document.getElementById('warn-wrap').innerHTML = warns
-          .map((w) => '<div class="warn-banner">' + esc(w.message) + '</div>')
-          .join('');
+        const errs = pool.recentErrors || [];
+        document.getElementById('warn-wrap').innerHTML =
+          warns.map((w) => '<div class="warn-banner">' + esc(w.message) + '</div>').join('') +
+          errs
+            .slice(0, 3)
+            .map(
+              (e) =>
+                '<div class="warn-banner" style="border-color:rgba(255,93,93,0.45);color:#ffb3b3;background:rgba(255,93,93,0.12)">' +
+                '<strong>最近底层报错 (' + esc(e.model) + ')：</strong>' + esc(e.error) + '</div>',
+            )
+            .join('');
 
         const sessions = pool.sessions || [];
         const sBox = document.getElementById('sessions-list');
