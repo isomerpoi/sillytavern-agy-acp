@@ -10,12 +10,13 @@ import {
   FALLBACK_MODELS,
   fetchAgyModels,
   fetchAgyQuota,
+  isAndroidPlatform,
   normalizeProxyUrl,
 } from './acp.js';
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.1.8';
+const PLUGIN_VERSION = '1.1.9';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(PLUGIN_DIR, 'runtime-config.json');
@@ -215,63 +216,67 @@ export async function init(router) {
     }
   });
 
+  function applyRuntimeConfigPatch(body = {}) {
+    const prevProxy = runtimeConfig.proxyUrl;
+
+    if (typeof body.turnTimeoutSeconds === 'number' && Number.isFinite(body.turnTimeoutSeconds)) {
+      runtimeConfig.turnTimeoutSeconds = Math.max(30, Math.min(900, Math.round(body.turnTimeoutSeconds)));
+    }
+    if (typeof body.includeThoughts === 'boolean') {
+      runtimeConfig.includeThoughts = body.includeThoughts;
+    }
+    if (typeof body.inlineErrors === 'boolean') {
+      runtimeConfig.inlineErrors = body.inlineErrors;
+    }
+    if (typeof body.autoRebuildOnRewind === 'boolean') {
+      runtimeConfig.autoRebuildOnRewind = body.autoRebuildOnRewind;
+    }
+    if (typeof body.keepCacheOnReroll === 'boolean') {
+      runtimeConfig.keepCacheOnReroll = body.keepCacheOnReroll;
+    }
+    if (typeof body.autoRebuildOnEdit === 'boolean') {
+      runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
+    }
+    if (typeof body.injectWorldbookDelta === 'boolean') {
+      runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
+    }
+    if (typeof body.proxyUrl === 'string') {
+      runtimeConfig.proxyUrl = normalizeProxyUrl(body.proxyUrl);
+    }
+
+    sessionPool.updateConfig({
+      turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
+      includeThoughts: runtimeConfig.includeThoughts,
+      autoRebuildOnRewind: runtimeConfig.autoRebuildOnRewind,
+      keepCacheOnReroll: runtimeConfig.keepCacheOnReroll,
+      autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
+      injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+      proxyUrl: runtimeConfig.proxyUrl,
+    });
+
+    savePersistedConfig(runtimeConfig);
+
+    // 若修改了代理地址，后台自动重新拉取一次模型与额度以立即生效
+    if (runtimeConfig.proxyUrl !== prevProxy) {
+      quotaFetchedAtMs = 0;
+      fetchAgyModels(AGY_PATH, log, runtimeConfig.proxyUrl)
+        .then((models) => {
+          cachedModels = models;
+        })
+        .catch(() => {});
+      getQuotaSnapshot({ force: true }).catch(() => {});
+    }
+
+    return { ...runtimeConfig };
+  }
+
   router.post('/config', (req, res) => {
     try {
       if (!sessionPool) {
         return res.status(503).json({ ok: false, error: 'Session pool is not active' });
       }
-      const body = req.body || {};
-      const prevProxy = runtimeConfig.proxyUrl;
-
-      if (typeof body.turnTimeoutSeconds === 'number' && Number.isFinite(body.turnTimeoutSeconds)) {
-        runtimeConfig.turnTimeoutSeconds = Math.max(30, Math.min(900, Math.round(body.turnTimeoutSeconds)));
-      }
-      if (typeof body.includeThoughts === 'boolean') {
-        runtimeConfig.includeThoughts = body.includeThoughts;
-      }
-      if (typeof body.inlineErrors === 'boolean') {
-        runtimeConfig.inlineErrors = body.inlineErrors;
-      }
-      if (typeof body.autoRebuildOnRewind === 'boolean') {
-        runtimeConfig.autoRebuildOnRewind = body.autoRebuildOnRewind;
-      }
-      if (typeof body.keepCacheOnReroll === 'boolean') {
-        runtimeConfig.keepCacheOnReroll = body.keepCacheOnReroll;
-      }
-      if (typeof body.autoRebuildOnEdit === 'boolean') {
-        runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
-      }
-      if (typeof body.injectWorldbookDelta === 'boolean') {
-        runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
-      }
-      if (typeof body.proxyUrl === 'string') {
-        runtimeConfig.proxyUrl = normalizeProxyUrl(body.proxyUrl);
-      }
-
-      sessionPool.updateConfig({
-        turnTimeoutSeconds: runtimeConfig.turnTimeoutSeconds,
-        includeThoughts: runtimeConfig.includeThoughts,
-        autoRebuildOnRewind: runtimeConfig.autoRebuildOnRewind,
-        keepCacheOnReroll: runtimeConfig.keepCacheOnReroll,
-        autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
-        injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
-        proxyUrl: runtimeConfig.proxyUrl,
-      });
-
-      savePersistedConfig(runtimeConfig);
-
-      // 若修改了代理地址，后台自动重新拉取一次模型与额度以立即生效
-      if (runtimeConfig.proxyUrl !== prevProxy) {
-        quotaFetchedAtMs = 0;
-        fetchAgyModels(AGY_PATH, log, runtimeConfig.proxyUrl)
-          .then((models) => {
-            cachedModels = models;
-          })
-          .catch(() => {});
-        getQuotaSnapshot({ force: true }).catch(() => {});
-      }
-
-      return res.json({ ok: true, config: { ...runtimeConfig } });
+      const updated = applyRuntimeConfigPatch(req.body || {});
+      return res.json({ ok: true, config: updated });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err?.message || 'Config update failed' });
     }
@@ -313,7 +318,7 @@ export async function init(router) {
     autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
     injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
     proxyUrl: runtimeConfig.proxyUrl,
-    useSandbox: true,
+    useSandbox: !isAndroidPlatform(),
     log,
   });
 
@@ -326,6 +331,12 @@ export async function init(router) {
       inlineErrors: runtimeConfig.inlineErrors,
       heartbeatMs: HEARTBEAT_MS,
     }),
+    dashboardOptions: {
+      version: PLUGIN_VERSION,
+      getConfig: () => ({ ...runtimeConfig }),
+      updateConfig: applyRuntimeConfigPatch,
+      getQuota: getQuotaSnapshot,
+    },
     log,
   });
 

@@ -1,6 +1,7 @@
 // OpenAI 兼容 HTTP 桥：监听 127.0.0.1:8770，提供 SSE 10 秒心跳、单字符串输出封装 tool_calls 自动打包与楼层内报错展示
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { createDashboardHandler } from './dashboard.js';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const PREFERRED_WRAPPER_NAMES = new Set([
@@ -360,11 +361,26 @@ export function createBridgeServer({
   sessionPool,
   getModels,
   getRuntimeOptions = () => ({ inlineErrors: true, heartbeatMs: 10_000 }),
+  dashboardOptions = null,
   log = () => {},
 }) {
   if (host !== '127.0.0.1' && host !== 'localhost') {
     throw new Error(`Security violation: bridge server must bind strictly to 127.0.0.1 (got "${host}")`);
   }
+
+  const handleDashboardRoute = dashboardOptions
+    ? createDashboardHandler({
+        version: dashboardOptions.version || '1.1.9',
+        host,
+        port,
+        sessionPool,
+        getModels,
+        getConfig: dashboardOptions.getConfig,
+        updateConfig: dashboardOptions.updateConfig,
+        getQuota: dashboardOptions.getQuota,
+        readJsonBody,
+      })
+    : null;
 
   /** @type {Set<import('node:net').Socket>} */
   const sockets = new Set();
@@ -380,6 +396,11 @@ export function createBridgeServer({
         });
         res.end();
         return;
+      }
+
+      if (handleDashboardRoute) {
+        const handled = await handleDashboardRoute(req, res, method, pathname);
+        if (handled) return;
       }
 
       if (method === 'GET' && (pathname === '/health' || pathname === '/v1/health')) {

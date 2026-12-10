@@ -6,6 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
+export function isAndroidPlatform() {
+  return (
+    process.platform === 'android' ||
+    Boolean(process.env.TERMUX_VERSION) ||
+    Boolean(process.env.ANDROID_ROOT && String(process.env.PREFIX || '').includes('com.termux'))
+  );
+}
+
 function resolveDefaultAgyPath() {
   const candidates =
     process.platform === 'win32'
@@ -15,6 +23,7 @@ function resolveDefaultAgyPath() {
         ]
       : [
           path.join(os.homedir(), '.local', 'bin', 'agy'),
+          process.env.PREFIX ? path.join(process.env.PREFIX, 'bin', 'agy') : '',
           '/usr/local/bin/agy',
           '/usr/bin/agy',
         ];

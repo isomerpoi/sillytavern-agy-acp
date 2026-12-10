@@ -1,8 +1,8 @@
-// ACP 会话池 v1.1.8：三区解析 + 有状态前后缀差分 + hide 滑窗会话指纹继承保缓存 + 数据库表格按行增量 + 按模型底座分轨保主缓存
+// ACP 会话池 v1.1.9：三区解析 + 有状态前后缀差分 + hide 滑窗会话指纹继承保缓存 + 数据库表格按行增量 + 原生安卓 Termux 适配
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
-import { AcpClient, DEFAULT_AGY_PATH, normalizeProxyUrl } from './acp.js';
+import { AcpClient, DEFAULT_AGY_PATH, isAndroidPlatform, normalizeProxyUrl } from './acp.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 const MAX_DELTA_SEGMENT_CHARS = 8000;
@@ -793,7 +793,11 @@ export class SessionPool {
     // 默认关闭前文微变强制重建，防止酒馆深度注入（@Depth）与提示词正则误杀缓存
     this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
     this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
-    this.useSandbox = options.useSandbox !== false;
+    // 安卓原生 Termux 非 Root 环境内核不支持 Linux User Namespace 沙箱，默认跳过避免首轮无效重试延迟（协议层仍 100% 拦截全部工具）
+    this.useSandbox =
+      options.useSandbox !== undefined
+        ? Boolean(options.useSandbox) && (!isAndroidPlatform() || process.env.AGY_ACP_SANDBOX === '1')
+        : !isAndroidPlatform();
     this.proxyUrl = normalizeProxyUrl(options.proxyUrl || '');
     this.log = options.log || (() => {});
 
