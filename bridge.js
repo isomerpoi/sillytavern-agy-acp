@@ -370,7 +370,7 @@ export function createBridgeServer({
 
   const handleDashboardRoute = dashboardOptions
     ? createDashboardHandler({
-        version: dashboardOptions.version || '1.1.9',
+        version: dashboardOptions.version || '1.1.10',
         host,
         port,
         sessionPool,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sillytavern-agy-acp 安卓 Termux / PRoot Linux 纯本地一键部署与中文控制台脚本 (v1.1.9)
+# sillytavern-agy-acp 安卓 Termux / PRoot Linux 纯本地一键部署与中文控制台脚本 (v1.1.10)
 # 适用场景：手机端 Tavo / OMate / ChatterUI / Termux SillyTavern 纯本地连接官方 AGY ACP (127.0.0.1:8770/v1)
 # 安全承诺：不修改官方二进制、不提取 .gemini OAuth 凭据、死绑本机 127.0.0.1 回环
 

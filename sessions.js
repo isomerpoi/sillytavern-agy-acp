@@ -1,12 +1,13 @@
-// ACP 会话池 v1.1.9：三区解析 + 有状态前后缀差分 + hide 滑窗会话指纹继承保缓存 + 数据库表格按行增量 + 原生安卓 Termux 适配
+// ACP 会话池 v1.1.10：三区解析 + 有状态前后缀差分 + hide 滑窗会话继承 + 动态世界书两阶段提交与超长增量无损同步 + 原生安卓 Termux 适配
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
 import { AcpClient, DEFAULT_AGY_PATH, isAndroidPlatform, normalizeProxyUrl } from './acp.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
-const MAX_DELTA_SEGMENT_CHARS = 8000;
-const MAX_DELTA_TOTAL_CHARS = 12000;
+const OVERSIZED_PARA_LINE_DIFF_CHARS = 3000;
+const MAX_DELTA_UNIT_CHUNK_CHARS = 4000;
+const MAX_DELTA_TOTAL_CHARS = 20000;
 // 复用会话时允许随本轮用户输入附带的尾部固定锚点总字数上限（覆盖卢克之光 231 字 + 尾部格式/CoT 规则，同时避免万字静态块重复刷屏）
 const MAX_TAIL_ANCHOR_REPEAT_CHARS = 3500;
 // 同一对话最多并存的不同模型底座轨道数（主模型 + 副模型救场各占一轨，互不顶掉缓存，超出自动淘汰最久未用轨）
@@ -101,6 +102,61 @@ function parseMarkdownTableParagraph(para) {
 
 function makeTableRowFingerprint(headerKey, rowLine) {
   return sha256Short(`tblrow|${headerKey}|${normalizeParagraphForFingerprint(rowLine)}`);
+}
+
+function makeLineUnitFingerprint(lineUnit) {
+  return sha256Short(`ln|${normalizeParagraphForFingerprint(lineUnit)}`);
+}
+
+/**
+ * 将超长非表格段落按单换行 `\n`（及超长无换行单行硬切块）拆分为细粒度去重单元：
+ * - 既能完整提取不用双换行 `\n\n` 分段的万字单条世界书（零截断、零丢失），
+ * - 又能避免「数万字合并大预设里仅有 1 行随机宏微变」时把整块旧设定重复刷屏。
+ * @param {string} para
+ * @returns {string[]}
+ */
+function splitParagraphIntoLineUnits(para) {
+  const rawLines = String(para || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 4);
+  const units = [];
+  for (const line of rawLines) {
+    if (line.length <= MAX_DELTA_UNIT_CHUNK_CHARS) {
+      units.push(line);
+    } else {
+      for (let pos = 0; pos < line.length; pos += MAX_DELTA_UNIT_CHUNK_CHARS) {
+        const slice = line.slice(pos, pos + MAX_DELTA_UNIT_CHUNK_CHARS).trim();
+        if (slice.length >= 4) units.push(slice);
+      }
+    }
+  }
+  return units;
+}
+
+/**
+ * 为新建/重建会话初始化已知系统设定指纹集合（同时索引段落指纹、Markdown 表格行指纹及中长段落单行指纹）。
+ * @param {string[]} systemSegments
+ * @returns {Set<string>}
+ */
+function buildInitialKnownParagraphHashes(systemSegments) {
+  const known = new Set();
+  for (const seg of systemSegments || []) {
+    for (const para of splitIntoParagraphs(seg)) {
+      known.add(sha256Short(normalizeParagraphForFingerprint(para)));
+      const table = parseMarkdownTableParagraph(para);
+      if (table) {
+        for (const row of table.dataRows) {
+          known.add(makeTableRowFingerprint(table.headerKey, row));
+        }
+      } else if (para.length >= 400) {
+        for (const unit of splitParagraphIntoLineUnits(para)) {
+          known.add(makeLineUnitFingerprint(unit));
+        }
+      }
+    }
+  }
+  return known;
 }
 
 function longestCommonPrefixLength(a, b) {
@@ -1279,65 +1335,182 @@ export class SessionPool {
   }
 
   /**
-   * 按段落级（以及 Markdown 记忆表格按行级）去重提取真正新增的动态世界书/总结片段，绝不重复注入带时间戳微变的大段主预设。
+   * 纯只读规划本轮动态世界书/总结增量（两阶段提交第 1 阶段，绝不提前写入 `entry.knownParagraphHashes`）：
+   * 1. 仅在实际发送且本轮生成成功后才由调用方提交 `hashesToCommit`，彻底修复超限跳过、中途停止或报错重试时设定永久丢失的问题（Issue #1）；
+   * 2. 超长非表格单段（>3000 字）自动按单换行细粒度去重分块，Markdown 表格按变更行分块，不再一刀切丢弃超长单段；
+   * 3. 单轮新增设定 <= 20000 字时直接当轮完整注入保缓存；> 20000 字时优先触发一次干净会话重建全量同步（若刚重建过仍连续超 20000 字则自动降级为分批限额注入，未发块不打标留待下轮补发）。
    */
-  #extractWorldbookDelta(entry, systemSegments) {
-    const freshParagraphs = [];
-    let totalChars = 0;
+  #planWorldbookDelta(entry, systemSegments) {
+    const seenInPass = new Set();
+    const zeroTextHashes = [];
+    /** @type {Array<{ text: string, hashes: string[] }>} */
+    const candidateBlocks = [];
 
     for (const seg of systemSegments) {
       for (const para of splitIntoParagraphs(seg)) {
         const fp = sha256Short(normalizeParagraphForFingerprint(para));
-        if (entry.knownParagraphHashes.has(fp)) continue;
-        entry.knownParagraphHashes.add(fp);
+        if (entry.knownParagraphHashes.has(fp) || seenInPass.has(fp)) continue;
+        seenInPass.add(fp);
 
-        // 若是记忆表格/数据库插件的 Markdown 表格，仅抽取「表头 + 本轮新增或变更行」，省额度且突破整表字数上限
+        // 1) 标准 Markdown 记忆表格：仅抽取「表头 + 新增/变更行」，超大表自动按 8000 字切分子表块
         const table = parseMarkdownTableParagraph(para);
         if (table) {
           const changedRows = [];
           for (const row of table.dataRows) {
             const rowFp = makeTableRowFingerprint(table.headerKey, row);
-            if (entry.knownParagraphHashes.has(rowFp)) continue;
-            entry.knownParagraphHashes.add(rowFp);
-            changedRows.push(row);
+            if (entry.knownParagraphHashes.has(rowFp) || seenInPass.has(rowFp)) continue;
+            seenInPass.add(rowFp);
+            changedRows.push({ row, rowFp });
           }
           if (changedRows.length === 0) {
+            zeroTextHashes.push(fp);
             continue;
           }
-          const compactTable = [...table.headerLines, ...changedRows].join('\n');
-          if (compactTable.length > MAX_DELTA_SEGMENT_CHARS) {
-            continue;
+
+          const headerPrefix = table.headerLines.join('\n');
+          const maxTableChunkChars = MAX_DELTA_UNIT_CHUNK_CHARS * 2;
+          const subTables = [];
+          let curRows = [];
+          let curLen = headerPrefix.length;
+
+          for (const item of changedRows) {
+            if (curRows.length > 0 && curLen + 1 + item.row.length > maxTableChunkChars) {
+              subTables.push(curRows);
+              curRows = [];
+              curLen = headerPrefix.length;
+            }
+            curRows.push(item);
+            curLen += 1 + item.row.length;
           }
-          totalChars += compactTable.length;
-          freshParagraphs.push(compactTable);
+          if (curRows.length > 0) subTables.push(curRows);
+
+          for (let idx = 0; idx < subTables.length; idx++) {
+            const chunkRows = subTables[idx];
+            const hashes = chunkRows.map((r) => r.rowFp);
+            if (idx === subTables.length - 1) {
+              hashes.push(fp);
+            }
+            candidateBlocks.push({
+              text: `${headerPrefix}\n${chunkRows.map((r) => r.row).join('\n')}`,
+              hashes,
+            });
+          }
           continue;
         }
 
-        // 单段超过上限通常是合并后的大预设块被动态宏改写，跳过以防污染上下文
-        if (para.length > MAX_DELTA_SEGMENT_CHARS) {
+        // 2) 超长非表格段落（> 3000 字）：按单换行细粒度比对指纹并按 4000 字分块，既保住万字无空行世界书又防大预设微变刷屏
+        if (para.length > OVERSIZED_PARA_LINE_DIFF_CHARS) {
+          const units = splitParagraphIntoLineUnits(para);
+          const freshUnits = [];
+          for (const unit of units) {
+            const uFp = makeLineUnitFingerprint(unit);
+            if (entry.knownParagraphHashes.has(uFp) || seenInPass.has(uFp)) continue;
+            seenInPass.add(uFp);
+            freshUnits.push({ unit, uFp });
+          }
+          if (freshUnits.length === 0) {
+            zeroTextHashes.push(fp);
+            continue;
+          }
+
+          const subChunks = [];
+          let curUnits = [];
+          let curLen = 0;
+          for (const item of freshUnits) {
+            if (curUnits.length > 0 && curLen + 1 + item.unit.length > MAX_DELTA_UNIT_CHUNK_CHARS) {
+              subChunks.push(curUnits);
+              curUnits = [];
+              curLen = 0;
+            }
+            curUnits.push(item);
+            curLen += (curLen > 0 ? 1 : 0) + item.unit.length;
+          }
+          if (curUnits.length > 0) subChunks.push(curUnits);
+
+          for (let idx = 0; idx < subChunks.length; idx++) {
+            const grp = subChunks[idx];
+            const hashes = grp.map((u) => u.uFp);
+            if (idx === subChunks.length - 1) {
+              hashes.push(fp);
+            }
+            candidateBlocks.push({
+              text: grp.map((u) => u.unit).join('\n'),
+              hashes,
+            });
+          }
           continue;
         }
-        totalChars += para.length;
-        freshParagraphs.push(para);
+
+        // 3) 常规段落（<= 3000 字）
+        const hashes = [fp];
+        if (para.length >= 400) {
+          for (const unit of splitParagraphIntoLineUnits(para)) {
+            hashes.push(makeLineUnitFingerprint(unit));
+          }
+        }
+        candidateBlocks.push({ text: para, hashes });
       }
     }
 
-    if (freshParagraphs.length === 0) {
-      return { text: '', count: 0 };
+    if (candidateBlocks.length === 0) {
+      return {
+        shouldRebuild: false,
+        text: '',
+        count: 0,
+        rawTotalChars: 0,
+        deferredCount: 0,
+        deferredChars: 0,
+        hashesToCommit: zeroTextHashes,
+      };
     }
 
-    if (totalChars > MAX_DELTA_TOTAL_CHARS) {
-      this.log('WARN', 'worldbook_delta_too_large_skipped', {
-        chatKey: entry.chatKey,
-        paragraphs: freshParagraphs.length,
-        totalChars,
-      });
-      return { text: '', count: 0 };
+    const rawTotalChars = candidateBlocks.reduce((sum, b) => sum + b.text.length, 0);
+
+    if (rawTotalChars > MAX_DELTA_TOTAL_CHARS) {
+      if (!entry.justRebuiltForLargeWorldbook) {
+        return {
+          shouldRebuild: true,
+          text: '',
+          count: 0,
+          rawTotalChars,
+          deferredCount: candidateBlocks.length,
+          deferredChars: rawTotalChars,
+          hashesToCommit: [],
+        };
+      }
+
+      // 防循环降级：若刚因大世界书重建过紧接着下一轮又产生 >20000 字新内容，改为按预算分批注入，未发块不记已知留待后续轮次继续补发
+      const selected = [];
+      let packedChars = 0;
+      for (const block of candidateBlocks) {
+        if (selected.length > 0 && packedChars + block.text.length > MAX_DELTA_TOTAL_CHARS) {
+          break;
+        }
+        selected.push(block);
+        packedChars += block.text.length;
+      }
+      const deferredBlocks = candidateBlocks.slice(selected.length);
+      const deferredChars = deferredBlocks.reduce((sum, b) => sum + b.text.length, 0);
+
+      return {
+        shouldRebuild: false,
+        text: selected.map((b) => b.text).join('\n\n'),
+        count: selected.length,
+        rawTotalChars,
+        deferredCount: deferredBlocks.length,
+        deferredChars,
+        hashesToCommit: [...zeroTextHashes, ...selected.flatMap((b) => b.hashes)],
+      };
     }
 
     return {
-      text: freshParagraphs.join('\n\n'),
-      count: freshParagraphs.length,
+      shouldRebuild: false,
+      text: candidateBlocks.map((b) => b.text).join('\n\n'),
+      count: candidateBlocks.length,
+      rawTotalChars,
+      deferredCount: 0,
+      deferredChars: 0,
+      hashesToCommit: [...zeroTextHashes, ...candidateBlocks.flatMap((b) => b.hashes)],
     };
   }
 
@@ -1411,6 +1584,31 @@ export class SessionPool {
       rebuilt = true;
     }
 
+    // 3. 预规划动态世界书增量：若单轮一次性新增超过 20,000 字全新系统设定，自动重建一次干净会话全量同步并通知前端面板
+    let plannedDelta = null;
+    let rebuiltForLargeWorldbook = false;
+    if (entry && this.injectWorldbookDelta && analyzed.systemSegments.length > 0) {
+      plannedDelta = this.#planWorldbookDelta(entry, analyzed.systemSegments);
+      if (plannedDelta.shouldRebuild) {
+        this.sessions.delete(laneKey);
+        this.log('INFO', 'session_rebuilding_large_worldbook_delta', {
+          chatKey,
+          laneKey,
+          oldSessionId: entry.client.sessionId,
+          newSystemChars: plannedDelta.rawTotalChars,
+        });
+        this.addWarning(
+          'worldbook_large_delta_rebuilt',
+          `检测到本轮一次性新增了 ${plannedDelta.rawTotalChars.toLocaleString()} 字系统设定/世界书，已自动重建会话以 100% 完整加载新设定（后续轮次将自动恢复缓存）。`,
+        );
+        await entry.client.close();
+        entry = undefined;
+        plannedDelta = null;
+        rebuilt = true;
+        rebuiltForLargeWorldbook = true;
+      }
+    }
+
     const reused = Boolean(entry);
 
     if (!entry) {
@@ -1444,18 +1642,7 @@ export class SessionPool {
         log: this.log,
       });
 
-      const knownParagraphHashes = new Set();
-      for (const seg of analyzed.systemSegments) {
-        for (const para of splitIntoParagraphs(seg)) {
-          knownParagraphHashes.add(sha256Short(normalizeParagraphForFingerprint(para)));
-          const table = parseMarkdownTableParagraph(para);
-          if (table) {
-            for (const row of table.dataRows) {
-              knownParagraphHashes.add(makeTableRowFingerprint(table.headerKey, row));
-            }
-          }
-        }
-      }
+      const knownParagraphHashes = buildInitialKnownParagraphHashes(analyzed.systemSegments);
 
       // 若首轮遇到 Single user message 超长单消息，将前部设定剥入 systemPrompt 便于后续复用缓存
       let initialSystemPrompt = analyzed.systemPrompt;
@@ -1487,6 +1674,7 @@ export class SessionPool {
         seenChatAssistantCoreHashes: new Set(analyzed.chatAssistants.map((a) => a.coreHash)),
         hasCompletedAnyTurn: false,
         lastTurnWasAborted: false,
+        justRebuiltForLargeWorldbook: rebuiltForLargeWorldbook,
         sentUserHashes: [...analyzed.priorUserHashes],
         knownParagraphHashes,
         turnCount: 0,
@@ -1525,7 +1713,7 @@ export class SessionPool {
             error: err.message,
           });
           this.useSandbox = false;
-          return this.#executeTurn(chatKey, messages, model, { onStart, onChunk, signal });
+          return this.#executeTurn(rawChatKey, analyzed, model, { onStart, onChunk, signal });
         }
         throw err;
       }
@@ -1593,17 +1781,21 @@ export class SessionPool {
     }
 
     let deltaWorldbookCount = 0;
-    if (reused && this.injectWorldbookDelta && analyzed.systemSegments.length > 0) {
-      const delta = this.#extractWorldbookDelta(entry, analyzed.systemSegments);
-      if (delta.count > 0 && delta.text) {
-        deltaWorldbookCount = delta.count;
-        promptText = `[补充设定/动态世界书]\n${delta.text}\n\n${promptText}`;
-        this.log('INFO', 'session_worldbook_delta_injected', {
-          chatKey,
-          sessionId: entry.client.sessionId,
-          deltaSegments: delta.count,
-          deltaChars: delta.text.length,
-        });
+    if (reused && plannedDelta && plannedDelta.count > 0 && plannedDelta.text) {
+      deltaWorldbookCount = plannedDelta.count;
+      promptText = `[补充设定/动态世界书]\n${plannedDelta.text}\n\n${promptText}`;
+      this.log('INFO', 'session_worldbook_delta_injected', {
+        chatKey,
+        sessionId: entry.client.sessionId,
+        deltaSegments: plannedDelta.count,
+        deltaChars: plannedDelta.text.length,
+        deferredSegments: plannedDelta.deferredCount || 0,
+      });
+      if (plannedDelta.deferredCount > 0) {
+        this.addWarning(
+          'worldbook_delta_batched',
+          `本轮新增系统设定共 ${plannedDelta.rawTotalChars.toLocaleString()} 字，已先行注入 ${plannedDelta.text.length.toLocaleString()} 字，剩余 ${plannedDelta.deferredChars.toLocaleString()} 字未丢失，将在后续轮次继续补发（若非主动开启超大世界书，请检查预设是否含每轮大幅变动的随机宏）。`,
+        );
       }
     }
 
@@ -1636,6 +1828,18 @@ export class SessionPool {
 
       const producedNonEmptyReply = Boolean(turnResult.text && turnResult.text.trim().length > 0);
       const wasAborted = Boolean(turnResult.aborted || turnResult.stopReason === 'cancelled');
+
+      // 两阶段提交第 2 阶段：仅当本轮实际生成了有效非空回复且未被中止时，才将本轮已发送的动态世界书哈希记为已知
+      if (producedNonEmptyReply && !wasAborted) {
+        if (plannedDelta && Array.isArray(plannedDelta.hashesToCommit)) {
+          for (const h of plannedDelta.hashesToCommit) {
+            entry.knownParagraphHashes.add(h);
+          }
+        }
+        if (!rebuiltForLargeWorldbook && (!plannedDelta || plannedDelta.rawTotalChars <= MAX_DELTA_TOTAL_CHARS)) {
+          entry.justRebuiltForLargeWorldbook = false;
+        }
+      }
 
       entry.turnCount += 1;
       // 若本轨道已有历史成功回合，而本轮撞甲空回（0 字）即将触发副模型救场，保留上一次成功回合锚点以便下一轮切回时无缝补齐中间剧情

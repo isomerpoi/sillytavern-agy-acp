@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 独立桥接模式 v1.1.9（专为安卓 Termux 本地桥接 Tavo / OMate / ChatterUI / 酒馆 与 Docker 宿主机设计）：
+// 独立桥接模式 v1.1.10（专为安卓 Termux 本地桥接 Tavo / OMate / ChatterUI / 酒馆 与 Docker 宿主机设计）：
 // 强制仅监听本机回环 127.0.0.1:8770：
 // - OpenAI 兼容端点：http://127.0.0.1:8770/v1
 // - 手机/桌面本地可视化控制台：http://127.0.0.1:8770/ （支持浏览器「添加到主屏幕」作为本地 App 使用）
@@ -20,7 +20,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const VERSION = '1.1.9';
+const VERSION = '1.1.10';
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(ROOT_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(ROOT_DIR, 'runtime-config.json');
