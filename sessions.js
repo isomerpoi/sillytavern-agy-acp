@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
-import { AcpClient, DEFAULT_AGY_PATH, isAndroidPlatform, normalizeProxyUrl } from './acp.js';
+import { AcpClient, DEFAULT_AGY_PATH, fetchAgyAgents, isAndroidPlatform, normalizeProxyUrl } from './acp.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 const OVERSIZED_PARA_LINE_DIFF_CHARS = 3000;
@@ -986,6 +986,7 @@ export class SessionPool {
   /**
    * @param {object} options
    * @param {string} [options.agyPath]
+   * @param {string} [options.agent]
    * @param {string} options.workspacesRoot
    * @param {number} [options.idleTimeoutMs]
    * @param {number} [options.turnTimeoutMs]
@@ -998,6 +999,8 @@ export class SessionPool {
    */
   constructor(options) {
     this.agyPath = options.agyPath || DEFAULT_AGY_PATH;
+    this.agent = options.agent || '';
+    this.agents = [];
     this.workspacesRoot = options.workspacesRoot;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60 * 1000;
     this.turnTimeoutMs = options.turnTimeoutMs ?? 300 * 1000;
@@ -1090,6 +1093,23 @@ export class SessionPool {
     if (this.recentErrors.length > 5) {
       this.recentErrors.length = 5;
     }
+  }
+
+  async listAgents() {
+    try {
+      this.agents = await fetchAgyAgents(this.agyPath, this.proxyUrl);
+      return { ok: true, agents: this.agents, agent: this.agent };
+    } catch (err) {
+      this.log('WARN', 'agents_fetch_failed', { code: err.code });
+      return { ok: false, agents: this.agents, agent: this.agent };
+    }
+  }
+
+  setAgent(name) {
+    if (name && name !== this.agent && !this.agents.includes(name)) {
+      throw new Error('请刷新列表并选择可用的 Agent');
+    }
+    this.agent = name;
   }
 
   /**
@@ -1744,6 +1764,13 @@ export class SessionPool {
       entry = undefined;
     }
 
+    if (entry && entry.client.agent !== this.agent) {
+      this.sessions.delete(laneKey);
+      await entry.client.close();
+      entry = undefined;
+      rebuilt = true;
+    }
+
     const pureReroll = entry ? isExactRerollRequest(entry, analyzed) : false;
 
     // 1. 智能时间线回退检测：
@@ -1829,6 +1856,7 @@ export class SessionPool {
       const cwd = path.join(this.workspacesRoot, chatKey, safePathSegment(modelFamily));
       const client = new AcpClient({
         agyPath: this.agyPath,
+        agent: this.agent,
         cwd,
         chatKey: laneKey,
         includeThoughts: this.includeThoughts,

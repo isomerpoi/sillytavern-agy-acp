@@ -58,6 +58,7 @@ function loadPersistedConfig() {
 function savePersistedConfig(cfg) {
   try {
     const payload = {
+      agent: cfg.agent,
       turnTimeoutSeconds: cfg.turnTimeoutSeconds,
       includeThoughts: cfg.includeThoughts,
       inlineErrors: cfg.inlineErrors,
@@ -79,6 +80,7 @@ let sessionPool = null;
 let bridge = null;
 let modelRegistry = null;
 let runtimeConfig = {
+  agent: typeof savedCfg.agent === 'string' ? savedCfg.agent : '',
   turnTimeoutSeconds:
     typeof savedCfg.turnTimeoutSeconds === 'number' && Number.isFinite(savedCfg.turnTimeoutSeconds)
       ? Math.max(30, Math.min(900, Math.round(savedCfg.turnTimeoutSeconds)))
@@ -189,6 +191,11 @@ export async function init(router) {
     });
   });
 
+  router.get('/agents', async (_req, res) => {
+    if (!sessionPool) return res.sendStatus(503);
+    return res.json(await sessionPool.listAgents());
+  });
+
   router.get('/models', async (req, res) => {
     try {
       const force = req.query?.force === '1' || req.query?.force === 'true';
@@ -237,6 +244,10 @@ export async function init(router) {
 
   function applyRuntimeConfigPatch(body = {}) {
     const prevProxy = runtimeConfig.proxyUrl;
+    if (typeof body.agent === 'string') {
+      sessionPool.setAgent(body.agent);
+      runtimeConfig.agent = body.agent;
+    }
 
     if (typeof body.turnTimeoutSeconds === 'number' && Number.isFinite(body.turnTimeoutSeconds)) {
       runtimeConfig.turnTimeoutSeconds = Math.max(30, Math.min(900, Math.round(body.turnTimeoutSeconds)));
@@ -321,6 +332,7 @@ export async function init(router) {
 
   sessionPool = new SessionPool({
     agyPath: AGY_PATH,
+    agent: runtimeConfig.agent,
     workspacesRoot: WORKSPACES_ROOT,
     idleTimeoutMs: Math.max(1, IDLE_MINUTES) * 60 * 1000,
     turnTimeoutMs: runtimeConfig.turnTimeoutSeconds * 1000,

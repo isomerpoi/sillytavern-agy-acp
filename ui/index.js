@@ -395,6 +395,8 @@
 
     const srvCfg = lastStatus?.config;
     if (srvCfg) {
+      const agent = document.getElementById('agy-acp-agent');
+      if (agent && !agent.disabled) agent.value = srvCfg.agent || '';
       const timeoutInput = document.getElementById('agy-acp-timeout-sec');
       const proxyInput = document.getElementById('agy-acp-proxy-url');
       const thoughtsChk = document.getElementById('agy-acp-include-thoughts');
@@ -482,6 +484,23 @@
     }
   }
 
+  async function refreshAgents() {
+    const select = document.getElementById('agy-acp-agent');
+    if (!select) return;
+    select.disabled = true;
+    try {
+      const { ok, agents, agent } = await apiGet('/agents');
+      select.replaceChildren(new Option('默认', ''));
+      for (const name of agents) select.add(new Option(name, name));
+      if (agent && !agents.includes(agent)) select.add(new Option(ok ? agent + '（不可用）' : agent, agent));
+      select.value = agent;
+      select.disabled = false;
+      if (!ok) notify('warning', '读取 Agent 列表失败');
+    } catch {
+      notify('warning', '读取 Agent 列表失败');
+    }
+  }
+
   async function refreshModels(force = true) {
     if (isFetchingModels) return;
     isFetchingModels = true;
@@ -529,6 +548,7 @@
       renderPanel();
     } catch (err) {
       notify('error', `更新配置失败：${err.message}`);
+      renderPanel();
     }
   }
 
@@ -686,6 +706,10 @@
               <input id="agy-acp-include-thoughts" type="checkbox" />
               <span>将模型思考流（agent_thought_chunk）拼入正文输出</span>
             </label>
+            <div class="agy-acp-config-stack">
+              <label for="agy-acp-agent">Antigravity Agent</label>
+              <select id="agy-acp-agent" class="text_pole" disabled><option value="">默认</option></select>
+            </div>
             <div class="agy-acp-config-row">
               <span>单轮生成超时秒数（万字大卡建议 300）</span>
               <div style="display:flex;align-items:center;gap:6px;">
@@ -708,7 +732,13 @@
     container.appendChild(wrapper);
 
     document.getElementById('agy-acp-btn-refresh-quota')?.addEventListener('click', () => refreshQuota(true));
-    document.getElementById('agy-acp-btn-refresh-status')?.addEventListener('click', () => refreshStatus());
+    document.getElementById('agy-acp-btn-refresh-status')?.addEventListener('click', () => {
+      refreshStatus();
+      refreshAgents();
+    });
+    document.getElementById('agy-acp-agent')?.addEventListener('change', (e) => {
+      pushServerConfig({ agent: e.target.value });
+    });
     document.getElementById('agy-acp-btn-fill-url')?.addEventListener('click', () => quickFillBridgeEndpoint());
     document.getElementById('agy-acp-btn-refresh-models')?.addEventListener('click', () => refreshModels(true));
     document.getElementById('agy-acp-btn-reset-all')?.addEventListener('click', () => resetSessions(''));
@@ -822,6 +852,7 @@
       if (lastStatus?.running && !lastQuota) {
         refreshQuota(false);
       }
+      if (lastStatus?.running) refreshAgents();
     });
   }
 
