@@ -189,7 +189,7 @@ function buildDashboardHtml(version, host, port) {
     .chip:active { background: #2d3c56; }
     .field { margin-bottom: 10px; }
     .field label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
-    .field input[type="text"], .field input[type="number"] {
+    .field input[type="text"], .field input[type="number"], .field select {
       width: 100%;
       margin-top: 5px;
       padding: 9px 10px;
@@ -336,6 +336,10 @@ function buildDashboardHtml(version, host, port) {
       </div>
       <div class="field">
         <label><input type="checkbox" id="cfg-inline-err" checked /> 在聊天气泡内显示中文排障提示</label>
+      </div>
+      <div class="field">
+        <label for="cfg-agent">Antigravity Agent</label>
+        <select id="cfg-agent" disabled><option value="">默认</option></select>
       </div>
       <div class="field">
         <div class="muted">单轮超时时间（秒，30 ~ 900）</div>
@@ -494,6 +498,23 @@ function buildDashboardHtml(version, host, port) {
         }
       } catch (e) {
         document.getElementById('st-badge').textContent = '连接断开';
+      }
+    }
+
+    async function loadAgents() {
+      const select = document.getElementById('cfg-agent');
+      select.disabled = true;
+      try {
+        const res = await fetch('/dashboard/api/agents', { headers: HEADERS });
+        const { ok, agents, agent } = await res.json();
+        select.replaceChildren(new Option('默认', ''));
+        for (const name of agents) select.add(new Option(name, name));
+        if (agent && !agents.includes(agent)) select.add(new Option(ok ? agent + '（不可用）' : agent, agent));
+        select.value = agent;
+        select.disabled = false;
+        if (!ok) showToast('读取 Agent 列表失败');
+      } catch {
+        showToast('读取 Agent 列表失败');
       }
     }
 
@@ -705,6 +726,7 @@ function buildDashboardHtml(version, host, port) {
 
     document.getElementById('btn-refresh').addEventListener('click', () => {
       loadStatus();
+      loadAgents();
       loadQuota(false);
     });
     document.getElementById('btn-models').addEventListener('click', () => refreshModels(true));
@@ -717,7 +739,9 @@ function buildDashboardHtml(version, host, port) {
       loadStatus();
     });
     document.getElementById('btn-save-cfg').addEventListener('click', async () => {
+      const agent = document.getElementById('cfg-agent');
       const payload = {
+        agent: agent.disabled ? undefined : agent.value,
         autoRebuildOnRewind: document.getElementById('cfg-rewind').checked,
         keepCacheOnReroll: document.getElementById('cfg-reroll-cache').checked,
         injectWorldbookDelta: document.getElementById('cfg-wb-delta').checked,
@@ -741,6 +765,7 @@ function buildDashboardHtml(version, host, port) {
     });
 
     loadStatus();
+    loadAgents();
     loadQuota(false);
     setInterval(loadStatus, 10000);
   </script>
@@ -827,6 +852,11 @@ export function createDashboardHandler({
         config: getConfig(),
         pool: poolStats,
       });
+      return true;
+    }
+
+    if (method === 'GET' && pathname === '/dashboard/api/agents') {
+      sendJson(res, 200, await sessionPool.listAgents());
       return true;
     }
 

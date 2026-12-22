@@ -57,6 +57,7 @@ function loadPersistedConfig() {
 function savePersistedConfig(cfg) {
   try {
     const payload = {
+      agent: cfg.agent,
       turnTimeoutSeconds: cfg.turnTimeoutSeconds,
       includeThoughts: cfg.includeThoughts,
       inlineErrors: cfg.inlineErrors,
@@ -74,6 +75,7 @@ function savePersistedConfig(cfg) {
 
 const savedCfg = loadPersistedConfig();
 let runtimeConfig = {
+  agent: typeof savedCfg.agent === 'string' ? savedCfg.agent : '',
   turnTimeoutSeconds:
     typeof savedCfg.turnTimeoutSeconds === 'number' && Number.isFinite(savedCfg.turnTimeoutSeconds)
       ? Math.max(30, Math.min(900, Math.round(savedCfg.turnTimeoutSeconds)))
@@ -142,6 +144,7 @@ modelRegistry.refresh({ force: true, background: true }).catch(() => {});
 
 const sessionPool = new SessionPool({
   agyPath: AGY_PATH,
+  agent: runtimeConfig.agent,
   workspacesRoot: WORKSPACES_ROOT,
   idleTimeoutMs: Math.max(1, IDLE_MINUTES) * 60 * 1000,
   turnTimeoutMs: runtimeConfig.turnTimeoutSeconds * 1000,
@@ -167,6 +170,10 @@ const pluginUpdater = createPluginUpdater({
 
 function applyConfigPatch(body = {}) {
   const prevProxy = runtimeConfig.proxyUrl;
+  if (typeof body.agent === 'string') {
+    sessionPool.setAgent(body.agent);
+    runtimeConfig.agent = body.agent;
+  }
   if (typeof body.turnTimeoutSeconds === 'number' && Number.isFinite(body.turnTimeoutSeconds)) {
     runtimeConfig.turnTimeoutSeconds = Math.max(30, Math.min(900, Math.round(body.turnTimeoutSeconds)));
   }

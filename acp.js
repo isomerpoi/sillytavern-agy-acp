@@ -1,5 +1,6 @@
 // ACP JSON-RPC 2.0（NDJSON）客户端：管理 agy 子进程生命周期、握手、建会话、发轮次、工具权限拒绝与官方额度查询
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -190,6 +191,16 @@ export function buildAgyChildEnv(proxyUrl = '') {
   }
 
   return childEnv;
+}
+
+export async function fetchAgyAgents(agyPath, proxyUrl) {
+  const { stdout } = await promisify(execFile)(agyPath, ['agents'], {
+    windowsHide: true,
+    env: buildAgyChildEnv(proxyUrl),
+    timeout: 10_000,
+  });
+  const names = stdout.replace(ANSI_ESCAPE_RE, '').split(/\r?\n/).map((line) => line.trim());
+  return [...new Set(names.filter(Boolean))];
 }
 
 /**
@@ -612,6 +623,7 @@ export class AcpClient extends EventEmitter {
   /**
    * @param {object} options
    * @param {string} [options.agyPath]
+   * @param {string} [options.agent]
    * @param {string} options.cwd
    * @param {string} [options.chatKey]
    * @param {boolean} [options.includeThoughts]
@@ -621,6 +633,7 @@ export class AcpClient extends EventEmitter {
   constructor(options) {
     super();
     this.agyPath = options.agyPath || DEFAULT_AGY_PATH;
+    this.agent = options.agent || '';
     this.cwd = options.cwd;
     this.chatKey = options.chatKey || 'unknown';
     this.includeThoughts = Boolean(options.includeThoughts);
@@ -667,6 +680,7 @@ export class AcpClient extends EventEmitter {
     // SessionPool 已在 Node 层按单会话单进程隔离管理（1 AcpClient = 1 session），
     // 直接使用单进程 `agy acp` 可彻底避免嵌套 `--process-per-session` 在安卓 Termux / 受限 Windows 下拉起二级 `--worker` 报错退出（-32603），并立省约 40%（~105MB/会话）内存占用。
     const args = ['acp'];
+    if (this.agent) args.push('--agent', this.agent);
     if (this.useSandbox) {
       args.push('--sandbox');
     }
