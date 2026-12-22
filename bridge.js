@@ -372,13 +372,16 @@ export function createBridgeServer({
 
   const handleDashboardRoute = dashboardOptions
     ? createDashboardHandler({
-        version: dashboardOptions.version || '1.1.13',
+        version: dashboardOptions.version || '1.1.14',
         host,
         port,
         sessionPool,
         getModels,
         getModelsSnapshot: dashboardOptions.getModelsSnapshot,
         refreshModels: dashboardOptions.refreshModels,
+        getUpdateStatus: dashboardOptions.getUpdateStatus,
+        checkUpdates: dashboardOptions.checkUpdates,
+        applyUpdate: dashboardOptions.applyUpdate,
         getConfig: dashboardOptions.getConfig,
         updateConfig: dashboardOptions.updateConfig,
         getQuota: dashboardOptions.getQuota,

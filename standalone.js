@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 独立桥接模式 v1.1.13（专为安卓 Termux 本地桥接 Tavo / OMate / ChatterUI / 酒馆 与 Docker 宿主机设计）：
+// 独立桥接模式 v1.1.14（专为安卓 Termux 本地桥接 Tavo / OMate / ChatterUI / 酒馆 与 Docker 宿主机设计）：
 // 强制仅监听本机回环 127.0.0.1:8770：
 // - OpenAI 兼容端点：http://127.0.0.1:8770/v1
 // - 手机/桌面本地可视化控制台：http://127.0.0.1:8770/ （支持浏览器「添加到主屏幕」作为本地 App 使用）
@@ -18,8 +18,9 @@ import {
 } from './acp.js';
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
+import { createPluginUpdater } from './updater.js';
 
-const VERSION = '1.1.13';
+const VERSION = '1.1.14';
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(ROOT_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(ROOT_DIR, 'runtime-config.json');
@@ -158,6 +159,15 @@ const sessionPool = new SessionPool({
   log,
 });
 
+const pluginUpdater = createPluginUpdater({
+  pluginDir: ROOT_DIR,
+  currentVersion: VERSION,
+  edition: 'standard',
+  getProxyUrl: () => runtimeConfig.proxyUrl,
+  isBusy: () => sessionPool.getStats().sessions.some((s) => s.busy),
+  log,
+});
+
 function applyConfigPatch(body = {}) {
   const prevProxy = runtimeConfig.proxyUrl;
   if (typeof body.agent === 'string') {
@@ -227,6 +237,9 @@ const bridge = createBridgeServer({
     version: VERSION,
     getModelsSnapshot: () => modelRegistry.getSnapshot(),
     refreshModels: (opts) => modelRegistry.refresh(opts),
+    getUpdateStatus: () => pluginUpdater.getStatus(),
+    checkUpdates: (opts) => pluginUpdater.checkForUpdates(opts),
+    applyUpdate: (opts) => pluginUpdater.applyUpdate(opts),
     getConfig: () => ({ ...runtimeConfig }),
     updateConfig: applyConfigPatch,
     getQuota: getQuotaSnapshot,
@@ -252,6 +265,10 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 await bridge.start();
 getQuotaSnapshot({ force: false }).catch(() => {});
+const startupUpdateTimer = setTimeout(() => {
+  pluginUpdater.checkForUpdates({ force: false }).catch(() => {});
+}, 10_000);
+startupUpdateTimer.unref?.();
 console.log(`[agy-acp standalone] v${VERSION} listening strictly on http://${HOST}:${PORT}`);
 console.log(`  - Web Console (Mobile / Desktop): http://127.0.0.1:${PORT}/`);
 console.log(`  - OpenAI Compatible API Base URL: http://127.0.0.1:${PORT}/v1`);

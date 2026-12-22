@@ -1,4 +1,4 @@
-// SillyTavern 前端扩展 v1.1.13：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、自动动态拉取最新模型与保缓存开关
+// SillyTavern 前端扩展 v1.1.14：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、自动动态拉取最新模型与一键在线更新
 (() => {
   const EXT_KEY = 'agy_acp_ui';
   const API_BASE = '/api/plugins/agy-acp';
@@ -13,6 +13,8 @@
   let lastQuota = null;
   let isFetchingQuota = false;
   let isFetchingModels = false;
+  let isCheckingUpdate = false;
+  let isApplyingUpdate = false;
   let lastAutoRefreshAt = 0;
 
   function getCtx() {
@@ -248,9 +250,18 @@
       } else {
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
+        const upd = lastStatus?.update;
+        const updCheck = upd?.lastCheck;
+        let updBadge = '';
+        if (upd?.pendingRestartVersion) {
+          updBadge = `<span class="agy-acp-badge ok" title="已完成在线更新，重启一次酒馆并刷新网页生效">待重启 v${escapeHtml(upd.pendingRestartVersion)}</span>`;
+        } else if (updCheck?.ok && updCheck?.hasUpdate) {
+          updBadge = `<span class="agy-acp-badge update" title="发现新版本 v${escapeHtml(updCheck.latestVersion)}，可在下方一键在线更新">有更新 v${escapeHtml(updCheck.latestVersion)}</span>`;
+        }
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.13')}` : '未运行'}</span>` +
-          (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.14')}` : '未运行'}</span>` +
+          (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '') +
+          updBadge;
       }
     }
 
@@ -440,6 +451,56 @@
       }
     }
 
+    const updateBoxEl = document.getElementById('agy-acp-update-box');
+    if (updateBoxEl) {
+      const upd = lastStatus?.update;
+      const chk = upd?.lastCheck;
+      const pending = upd?.pendingRestartVersion || chk?.pendingRestartVersion || null;
+      const chTxt = upd?.channel === 'enhanced' ? '特殊增强版 (enhanced)' : '官方原版 (main)';
+      const modeTxt = upd?.installMode === 'git' ? 'Git 仓库' : '文件包';
+
+      if (isApplyingUpdate || upd?.updating) {
+        updateBoxEl.innerHTML =
+          '<div class="agy-acp-muted">正在下载最新版本、校验代码语法并同步后端与前端面板，请勿关闭酒馆...</div>';
+      } else if (isCheckingUpdate) {
+        updateBoxEl.innerHTML = '<div class="agy-acp-muted">正在连接 GitHub 检查最新版本...</div>';
+      } else if (pending) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-pct-high">已在线更新至 v${escapeHtml(pending)}（当前内存运行 v${escapeHtml(lastStatus?.version || '')}）</div>` +
+          '<div class="agy-acp-muted" style="margin-top:3px;">重启一次 SillyTavern 并刷新浏览器页面即可生效；你的代理和面板配置已完整保留。</div>';
+      } else if (chk?.ok && chk?.hasUpdate) {
+        const notesHtml = chk.releaseNotes
+          ? `<div class="agy-acp-update-notes">${escapeHtml(chk.releaseNotes)}</div>`
+          : '';
+        const linkHtml = chk.releaseUrl
+          ? `<a class="agy-acp-btn" href="${escapeHtml(chk.releaseUrl)}" target="_blank" rel="noopener" style="text-decoration:none;"><i class="fa-solid fa-arrow-up-right-from-square"></i> 发布页</a>`
+          : '';
+        updateBoxEl.innerHTML =
+          `<div><strong style="color:#fde68a;">发现新版本 v${escapeHtml(chk.latestVersion)}</strong> <span class="agy-acp-muted">（当前 v${escapeHtml(upd?.currentVersion || lastStatus?.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)}）</span></div>` +
+          notesHtml +
+          `<div class="agy-acp-btn-row">` +
+          `<button type="button" class="agy-acp-btn primary" id="agy-acp-btn-apply-update"><i class="fa-solid fa-cloud-arrow-down"></i> 立即在线更新至 v${escapeHtml(chk.latestVersion)}</button>` +
+          linkHtml +
+          `</div>`;
+        document.getElementById('agy-acp-btn-apply-update')?.addEventListener('click', () => {
+          applyPluginUpdate(chk.latestVersion);
+        });
+      } else if (chk?.ok) {
+        const tStr = chk.checkedAt ? ` · 检查于 ${new Date(chk.checkedAt).toLocaleTimeString()}` : '';
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-muted">当前已是最新版本 v${escapeHtml(upd?.currentVersion || lastStatus?.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)}${escapeHtml(tStr)}</div>`;
+      } else if (chk && !chk.ok && chk.error) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-pct-low">检查更新失败：${escapeHtml(chk.error)}</div>` +
+          '<div class="agy-acp-muted" style="margin-top:3px;">如未开 TUN 直连 GitHub 超时，请先在下方填写「AGY 子进程代理地址」后再点检查更新。</div>';
+      } else if (lastStatus) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-muted">当前版本 v${escapeHtml(lastStatus.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)} · 点击右上角「检查更新」在线检测并一键升级</div>`;
+      } else {
+        updateBoxEl.innerHTML = '<div class="agy-acp-muted">等待服务端插件连接...</div>';
+      }
+    }
+
     renderChatBar();
   }
 
@@ -528,6 +589,70 @@
     }
   }
 
+  async function checkPluginUpdate(force = true) {
+    if (isCheckingUpdate) return;
+    isCheckingUpdate = true;
+    renderPanel();
+    try {
+      const data = await apiGet(`/update/check${force ? '?force=1' : ''}`);
+      if (lastStatus) {
+        lastStatus.update = {
+          ...(lastStatus.update || {}),
+          currentVersion: data.currentVersion || lastStatus.version,
+          channel: data.channel || lastStatus.update?.channel || 'main',
+          installMode: data.installMode || lastStatus.update?.installMode || 'files',
+          pendingRestartVersion: data.pendingRestartVersion || lastStatus.update?.pendingRestartVersion || null,
+          lastCheck: data,
+        };
+      }
+      if (data?.cooldown) {
+        notify('info', '15 秒内刚检查过更新，当前显示最新检测结果。');
+      } else if (!data?.ok) {
+        notify('warning', `检查更新失败：${data?.error || '请检查网络或代理设置'}`);
+      } else if (data?.hasUpdate) {
+        notify('success', `发现新版本 v${data.latestVersion}！可在扩展面板一键在线更新。`);
+      } else if (data?.alreadyUpdatedPendingRestart || data?.pendingRestartVersion) {
+        notify('info', `已更新至 v${data.pendingRestartVersion || data.latestVersion}，重启一次酒馆即可生效。`);
+      } else {
+        notify('success', `当前已是最新版本 v${data.latestVersion}。`);
+      }
+    } catch (err) {
+      notify('error', `检查更新失败：${err.message}`);
+    } finally {
+      isCheckingUpdate = false;
+      renderPanel();
+    }
+  }
+
+  async function applyPluginUpdate(targetVersion = '') {
+    if (isApplyingUpdate) return;
+    const ok = window.confirm(
+      `确认在线更新 AGY ACP 插件${targetVersion ? `至 v${targetVersion}` : ''}吗？\n\n` +
+        '更新过程会自动从官方 GitHub 仓库拉取代码、执行语法预检（失败自动回滚），完整保留你的代理与运行期设置，并自动同步前端扩展。\n' +
+        '更新完成后需重启一次 SillyTavern 并刷新网页生效。',
+    );
+    if (!ok) return;
+
+    isApplyingUpdate = true;
+    renderPanel();
+    try {
+      const res = await apiPost('/update/apply', {});
+      if (res?.ok && res?.updated) {
+        notify('success', res.message || `已在线更新至 v${res.updatedVersion}，请重启酒馆并刷新网页生效。`);
+      } else if (res?.ok) {
+        notify('info', res.message || '当前已是最新版本。');
+      } else {
+        notify('error', `在线更新失败：${res?.error || '未知错误'}`);
+      }
+      await refreshStatus();
+    } catch (err) {
+      notify('error', `在线更新异常：${err.message}`);
+    } finally {
+      isApplyingUpdate = false;
+      renderPanel();
+    }
+  }
+
   async function resetSessions(chatKey = '') {
     try {
       const res = await apiPost('/reset', chatKey ? { chatKey } : {});
@@ -611,6 +736,56 @@
       }
     }
 
+    const updateBoxEl = document.getElementById('agy-acp-update-box');
+    if (updateBoxEl) {
+      const upd = lastStatus?.update;
+      const chk = upd?.lastCheck;
+      const pending = upd?.pendingRestartVersion || chk?.pendingRestartVersion || null;
+      const chTxt = upd?.channel === 'enhanced' ? '特殊增强版 (enhanced)' : '官方原版 (main)';
+      const modeTxt = upd?.installMode === 'git' ? 'Git 仓库' : '文件包';
+
+      if (isApplyingUpdate || upd?.updating) {
+        updateBoxEl.innerHTML =
+          '<div class="agy-acp-muted">正在下载最新版本、校验代码语法并同步后端与前端面板，请勿关闭酒馆...</div>';
+      } else if (isCheckingUpdate) {
+        updateBoxEl.innerHTML = '<div class="agy-acp-muted">正在连接 GitHub 检查最新版本...</div>';
+      } else if (pending) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-pct-high">已在线更新至 v${escapeHtml(pending)}（当前内存运行 v${escapeHtml(lastStatus?.version || '')}）</div>` +
+          '<div class="agy-acp-muted" style="margin-top:3px;">重启一次 SillyTavern 并刷新浏览器页面即可生效；你的代理和面板配置已完整保留。</div>';
+      } else if (chk?.ok && chk?.hasUpdate) {
+        const notesHtml = chk.releaseNotes
+          ? `<div class="agy-acp-update-notes">${escapeHtml(chk.releaseNotes)}</div>`
+          : '';
+        const linkHtml = chk.releaseUrl
+          ? `<a class="agy-acp-btn" href="${escapeHtml(chk.releaseUrl)}" target="_blank" rel="noopener" style="text-decoration:none;"><i class="fa-solid fa-arrow-up-right-from-square"></i> 发布页</a>`
+          : '';
+        updateBoxEl.innerHTML =
+          `<div><strong style="color:#fde68a;">发现新版本 v${escapeHtml(chk.latestVersion)}</strong> <span class="agy-acp-muted">（当前 v${escapeHtml(upd?.currentVersion || lastStatus?.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)}）</span></div>` +
+          notesHtml +
+          `<div class="agy-acp-btn-row">` +
+          `<button type="button" class="agy-acp-btn primary" id="agy-acp-btn-apply-update"><i class="fa-solid fa-cloud-arrow-down"></i> 立即在线更新至 v${escapeHtml(chk.latestVersion)}</button>` +
+          linkHtml +
+          `</div>`;
+        document.getElementById('agy-acp-btn-apply-update')?.addEventListener('click', () => {
+          applyPluginUpdate(chk.latestVersion);
+        });
+      } else if (chk?.ok) {
+        const tStr = chk.checkedAt ? ` · 检查于 ${new Date(chk.checkedAt).toLocaleTimeString()}` : '';
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-muted">当前已是最新版本 v${escapeHtml(upd?.currentVersion || lastStatus?.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)}${escapeHtml(tStr)}</div>`;
+      } else if (chk && !chk.ok && chk.error) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-pct-low">检查更新失败：${escapeHtml(chk.error)}</div>` +
+          '<div class="agy-acp-muted" style="margin-top:3px;">如未开 TUN 直连 GitHub 超时，请先在下方填写「AGY 子进程代理地址」后再点检查更新。</div>';
+      } else if (lastStatus) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-muted">当前版本 v${escapeHtml(lastStatus.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)} · 点击右上角「检查更新」在线检测并一键升级</div>`;
+      } else {
+        updateBoxEl.innerHTML = '<div class="agy-acp-muted">等待服务端插件连接...</div>';
+      }
+    }
+
     renderChatBar();
   }
 
@@ -668,6 +843,16 @@
                 <i class="fa-solid fa-broom"></i> 重置全部 ACP 会话
               </button>
             </div>
+          </div>
+
+          <div class="agy-acp-section">
+            <div class="agy-acp-section-head">
+              <span class="agy-acp-section-title">插件版本与在线更新</span>
+              <button type="button" class="agy-acp-btn" id="agy-acp-btn-check-update">
+                <i class="fa-solid fa-cloud-arrow-down"></i> 检查更新
+              </button>
+            </div>
+            <div id="agy-acp-update-box"></div>
           </div>
 
           <div class="agy-acp-section">
@@ -741,6 +926,7 @@
     });
     document.getElementById('agy-acp-btn-fill-url')?.addEventListener('click', () => quickFillBridgeEndpoint());
     document.getElementById('agy-acp-btn-refresh-models')?.addEventListener('click', () => refreshModels(true));
+    document.getElementById('agy-acp-btn-check-update')?.addEventListener('click', () => checkPluginUpdate(true));
     document.getElementById('agy-acp-btn-reset-all')?.addEventListener('click', () => resetSessions(''));
 
     document.getElementById('agy-acp-show-chatbar')?.addEventListener('change', (e) => {
@@ -765,6 +951,56 @@
         modelsMetaEl.textContent = `已发现 ${cnt} 个模型 · ${src}${timeTxt}`;
       } else {
         modelsMetaEl.textContent = '';
+      }
+    }
+
+    const updateBoxEl = document.getElementById('agy-acp-update-box');
+    if (updateBoxEl) {
+      const upd = lastStatus?.update;
+      const chk = upd?.lastCheck;
+      const pending = upd?.pendingRestartVersion || chk?.pendingRestartVersion || null;
+      const chTxt = upd?.channel === 'enhanced' ? '特殊增强版 (enhanced)' : '官方原版 (main)';
+      const modeTxt = upd?.installMode === 'git' ? 'Git 仓库' : '文件包';
+
+      if (isApplyingUpdate || upd?.updating) {
+        updateBoxEl.innerHTML =
+          '<div class="agy-acp-muted">正在下载最新版本、校验代码语法并同步后端与前端面板，请勿关闭酒馆...</div>';
+      } else if (isCheckingUpdate) {
+        updateBoxEl.innerHTML = '<div class="agy-acp-muted">正在连接 GitHub 检查最新版本...</div>';
+      } else if (pending) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-pct-high">已在线更新至 v${escapeHtml(pending)}（当前内存运行 v${escapeHtml(lastStatus?.version || '')}）</div>` +
+          '<div class="agy-acp-muted" style="margin-top:3px;">重启一次 SillyTavern 并刷新浏览器页面即可生效；你的代理和面板配置已完整保留。</div>';
+      } else if (chk?.ok && chk?.hasUpdate) {
+        const notesHtml = chk.releaseNotes
+          ? `<div class="agy-acp-update-notes">${escapeHtml(chk.releaseNotes)}</div>`
+          : '';
+        const linkHtml = chk.releaseUrl
+          ? `<a class="agy-acp-btn" href="${escapeHtml(chk.releaseUrl)}" target="_blank" rel="noopener" style="text-decoration:none;"><i class="fa-solid fa-arrow-up-right-from-square"></i> 发布页</a>`
+          : '';
+        updateBoxEl.innerHTML =
+          `<div><strong style="color:#fde68a;">发现新版本 v${escapeHtml(chk.latestVersion)}</strong> <span class="agy-acp-muted">（当前 v${escapeHtml(upd?.currentVersion || lastStatus?.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)}）</span></div>` +
+          notesHtml +
+          `<div class="agy-acp-btn-row">` +
+          `<button type="button" class="agy-acp-btn primary" id="agy-acp-btn-apply-update"><i class="fa-solid fa-cloud-arrow-down"></i> 立即在线更新至 v${escapeHtml(chk.latestVersion)}</button>` +
+          linkHtml +
+          `</div>`;
+        document.getElementById('agy-acp-btn-apply-update')?.addEventListener('click', () => {
+          applyPluginUpdate(chk.latestVersion);
+        });
+      } else if (chk?.ok) {
+        const tStr = chk.checkedAt ? ` · 检查于 ${new Date(chk.checkedAt).toLocaleTimeString()}` : '';
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-muted">当前已是最新版本 v${escapeHtml(upd?.currentVersion || lastStatus?.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)}${escapeHtml(tStr)}</div>`;
+      } else if (chk && !chk.ok && chk.error) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-pct-low">检查更新失败：${escapeHtml(chk.error)}</div>` +
+          '<div class="agy-acp-muted" style="margin-top:3px;">如未开 TUN 直连 GitHub 超时，请先在下方填写「AGY 子进程代理地址」后再点检查更新。</div>';
+      } else if (lastStatus) {
+        updateBoxEl.innerHTML =
+          `<div class="agy-acp-muted">当前版本 v${escapeHtml(lastStatus.version || '')} · ${escapeHtml(chTxt)} · ${escapeHtml(modeTxt)} · 点击右上角「检查更新」在线检测并一键升级</div>`;
+      } else {
+        updateBoxEl.innerHTML = '<div class="agy-acp-muted">等待服务端插件连接...</div>';
       }
     }
 

@@ -5,3 +5,6 @@ node_modules/
 Thumbs.db
 *.log
 runtime-config.json
+standalone.pid
+.update-staging-*
+.update-backup-*

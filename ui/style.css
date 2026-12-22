@@ -43,6 +43,26 @@
   background: rgba(59, 130, 246, 0.14);
 }
 
+.agy-acp-badge.update {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.2);
+  font-weight: 600;
+}
+
+.agy-acp-update-notes {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.24);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  max-height: 130px;
+  overflow: auto;
+}
+
 .agy-acp-section {
   margin-top: 10px;
   padding: 10px;
